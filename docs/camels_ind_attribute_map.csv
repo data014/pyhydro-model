@@ -1,0 +1,211 @@
+group,attribute,dem_derived,pyhydro_equivalent,note
+anth,num_dams,no,n_reservoirs_upstream,
+anth,res_store_sum,no,water_storage_capacity,
+anth,n_dams,no,n_reservoirs_upstream,
+anth,first_dam_year,no,,
+anth,last_dam_year,no,,
+anth,total_storage,no,water_storage_capacity,
+anth,reservoir_index,no,DOR,
+anth,irrigation_frac,no,,
+anth,hydroelec_frac,no,,
+anth,drinking_frac,no,,
+anth,flood_frac,no,,
+anth,overflow_frac,no,,
+anth,navigation_frac,no,,
+anth,tailing_frac,no,,
+anth,pop_density_2000,no,,
+anth,pop_density_2005,no,,
+anth,pop_density_2010,no,,
+anth,pop_density_2015,no,,
+anth,pop_density_2020,no,,
+anth,urban_frac_1985,no,,
+anth,urban_frac_1995,no,,
+anth,urban_frac_2005,no,,
+anth,crops_frac_1985,no,,
+anth,crops_frac_1995,no,,
+anth,crops_frac_2005,no,,
+clim,p_mean,no,derivable from rain_mm,
+clim,p_max,no,derivable from rain_mm,
+clim,p_mean_anum,no,derivable from rain_mm,
+clim,p_monthly_variability,no,,
+clim,p_annual_variability,no,,
+clim,p_unif,no,,
+clim,high_prec_freq,no,derivable from rain_mm,
+clim,high_prec_dur,no,,
+clim,max_high_prec_dur,no,,
+clim,high_prec_timing,no,,
+clim,low_prec_freq,no,derivable from rain_mm,
+clim,low_prec_dur,no,,
+clim,max_low_prec_dur,no,,
+clim,low_prec_timing,no,,
+clim,asynchronicity,no,,
+clim,tmin_mean,no,"derivable from tmean_c, diurnal_range_c",
+clim,tmax_mean,no,"derivable from tmean_c, diurnal_range_c",
+clim,pet_mean,no,derivable from et0_mm_day,
+clim,pet_min,no,,
+clim,pet_max,no,,
+clim,pet_mean_anum,no,,
+clim,pet_gleam_mean,no,,
+clim,aet_gleam_mean,no,,
+clim,evap_canopy_mean,no,,
+clim,evap_canopy_min,no,,
+clim,evap_canopy_max,no,,
+clim,evap_canopy_anum,no,,
+clim,evap_surface_mean,no,,
+clim,evap_surface_min,no,,
+clim,evap_surface_max,no,,
+clim,evap_surface_anum,no,,
+clim,aridity_p_pet,no,derivable from rain_mm / et0_mm_day,
+clim,aridity_pet_aet,no,,
+clim,ai_mean,no,,
+clim,rel_hum_mean,no,,
+clim,srad_lw_mean,no,,
+clim,srad_sw_mean,no,,
+clim,wind_mean,no,,
+clim,sm_lvl1_mean,no,,
+clim,sm_lvl2_mean,no,,
+clim,sm_lvl3_mean,no,,
+clim,sm_lvl4_mean,no,,
+geol,geol_porosity,no,,
+geol,geol_permeability,no,,
+geol,geol_class_1st,no,,
+geol,geol_class_1st_frac,no,,
+geol,geol_class_2nd,no,,
+geol,geol_class_2nd_frac,no,,
+geol,carb_rocks_frac,no,,
+hydro,q_mean,no,,"streamflow signature - target leakage, evaluation only"
+hydro,runoff_ratio,no,,"streamflow signature - target leakage, evaluation only"
+hydro,streamflow_elas,no,,"streamflow signature - target leakage, evaluation only"
+hydro,slope_fdc,no,,"streamflow signature - target leakage, evaluation only"
+hydro,bfi,no,,"streamflow signature - target leakage, evaluation only"
+hydro,q_cv,no,,"streamflow signature - target leakage, evaluation only"
+hydro,q_10,no,,"streamflow signature - target leakage, evaluation only"
+hydro,q_25,no,,"streamflow signature - target leakage, evaluation only"
+hydro,q_50,no,,"streamflow signature - target leakage, evaluation only"
+hydro,q_75,no,,"streamflow signature - target leakage, evaluation only"
+hydro,q_90,no,,"streamflow signature - target leakage, evaluation only"
+hydro,q_zero,no,,"streamflow signature - target leakage, evaluation only"
+hydro,q_low_days,no,,"streamflow signature - target leakage, evaluation only"
+hydro,freq_q_low,no,,"streamflow signature - target leakage, evaluation only"
+hydro,q_high_days,no,,"streamflow signature - target leakage, evaluation only"
+hydro,freq_q_high,no,,"streamflow signature - target leakage, evaluation only"
+hydro,annual_q,no,maf_mcm (used only for DOR),"streamflow signature - target leakage, evaluation only"
+hydro,mean_anum_flow,no,maf_mcm (used only for DOR),"streamflow signature - target leakage, evaluation only"
+hydro,cen_time,no,,"streamflow signature - target leakage, evaluation only"
+hydro,gini_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,annual_max_1day,no,,"streamflow signature - target leakage, evaluation only"
+hydro,annual_max_3day,no,,"streamflow signature - target leakage, evaluation only"
+hydro,annual_max_7day,no,,"streamflow signature - target leakage, evaluation only"
+hydro,annual_max_30day,no,,"streamflow signature - target leakage, evaluation only"
+hydro,annual_max_90day,no,,"streamflow signature - target leakage, evaluation only"
+hydro,annual_min_7day,no,,"streamflow signature - target leakage, evaluation only"
+hydro,month_1day_max,no,,"streamflow signature - target leakage, evaluation only"
+hydro,month_1day_min,no,,"streamflow signature - target leakage, evaluation only"
+hydro,doy_min_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,doy_max_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,doy_min_flow_7,no,,"streamflow signature - target leakage, evaluation only"
+hydro,doy_max_flow_7,no,,"streamflow signature - target leakage, evaluation only"
+hydro,mean_jan_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,mean_feb_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,mean_mar_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,mean_apr_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,mean_may_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,mean_jun_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,mean_jul_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,mean_aug_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,mean_sep_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,mean_oct_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,mean_nov_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,mean_dec_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,cv_jan_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,cv_feb_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,cv_mar_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,cv_apr_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,cv_may_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,cv_jun_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,cv_jul_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,cv_aug_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,cv_sep_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,cv_oct_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,cv_nov_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,cv_dec_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,mean_swmn_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,mean_atmn_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,mean_wint_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,mean_sumr_flow,no,,"streamflow signature - target leakage, evaluation only"
+hydro,q_mean_swmn,no,,"streamflow signature - target leakage, evaluation only"
+hydro,q_5_swmn,no,,"streamflow signature - target leakage, evaluation only"
+hydro,q_25_swmn,no,,"streamflow signature - target leakage, evaluation only"
+hydro,q_50_swmn,no,,"streamflow signature - target leakage, evaluation only"
+hydro,q_75_swmn,no,,"streamflow signature - target leakage, evaluation only"
+hydro,q_95_swmn,no,,"streamflow signature - target leakage, evaluation only"
+hydro,rise_rate_mean,no,,"streamflow signature - target leakage, evaluation only"
+hydro,rise_rate_median,no,,"streamflow signature - target leakage, evaluation only"
+hydro,rise_days,no,,"streamflow signature - target leakage, evaluation only"
+hydro,fall_rate_mean,no,,"streamflow signature - target leakage, evaluation only"
+hydro,fall_rate_median,no,,"streamflow signature - target leakage, evaluation only"
+hydro,fall_days,no,,"streamflow signature - target leakage, evaluation only"
+hydro,num_hyd_alt,no,,"streamflow signature - target leakage, evaluation only"
+land,water_frac,no,water_wetland_pct,
+land,trees_frac,no,forest_pct,
+land,flooded_veg_frac,no,lulc_littoral_swamp_pct,
+land,crops_frac,no,cropland_pct,
+land,built_area_frac,no,urban_pct,
+land,bare_frac,no,fallow_barren_pct,
+land,range_frac,no,scrub_grass_pct,
+land,dom_land_cover,no,lulc_swat_dominant,
+land,dom_land_cover_frac,no,,
+land,lai_mean,no,,
+land,lai_min,no,,
+land,lai_max,no,,
+land,lai_diff,no,,
+name,ghi_stn_id,no,,identifier - never an input
+name,cwc_site_name,no,,identifier - never an input
+name,river_basin,no,,identifier - never an input
+name,cwc_river,no,,identifier - never an input
+name,ghi_group,no,,identifier - never an input
+name,flow_availability,no,,identifier - never an input
+soil,soil_depth,no,root_*_pct (partial),
+soil,soil_conductivity_top,no,,
+soil,soil_conductivity_sub,no,,
+soil,soil_awc_top,no,awc_mm_per_m,
+soil,soil_awc_sub,no,awc_mm_per_m,
+soil,soil_awsc_min,no,awc_mm_per_m,
+soil,soil_awsc_max,no,awc_mm_per_m,
+soil,soil_awsc_major,no,awc_mm_per_m,
+soil,sand_frac_top,no,sand_0_20_pct,
+soil,sand_frac_sub,no,sand_0_100_pct,
+soil,silt_frac_top,no,silt_0_20_pct,
+soil,silt_frac_sub,no,silt_0_100_pct,
+soil,clay_frac_top,no,clay_0_20_pct,
+soil,clay_frac_sub,no,clay_0_100_pct,
+soil,gravel_frac_top,no,,
+soil,gravel_frac_sub,no,,
+soil,bulkdens_top_major,no,,
+soil,bulkdense_top_mean,no,,
+soil,bulkdens_sub_major,no,,
+soil,bulkdens_sub_mean,no,,
+soil,org_carb_top_major,no,,
+soil,org_carb_top_mean,no,,
+soil,org_carb_sub_major,no,,
+soil,org_carb_sub_mean,no,,
+soil,organic_frac_top,no,,
+soil,organic_frac_sub,no,,
+soil,hsg_major,no,hsg_*_pct / curve_number,
+soil,wtd,no,,
+topo,cwc_lat,no,outlet_y,
+topo,cwc_lon,no,outlet_x,
+topo,ghi_lat,indirect (delineation/snap),snapped gauge (gauges layer),
+topo,ghi_lon,indirect (delineation/snap),snapped gauge (gauges layer),
+topo,elev_mean,direct,mean_elev_m,
+topo,elev_median,direct,,
+topo,elev_min,direct,outlet_elev_m (approx.),
+topo,elev_max,direct,,
+topo,slope_mean,direct,mean_slope_deg,
+topo,slope_median,direct,,
+topo,slope_min,direct,,
+topo,slope_max,direct,,
+topo,cwc_area,no,full_area_km2 (QA check only),
+topo,ghi_area,indirect (delineation/snap),full_area_km2,
+topo,gauge_elevation,direct,outlet_elev_m,
+topo,dpsbar,direct,mean_slope_deg / reach_slope (approx.),

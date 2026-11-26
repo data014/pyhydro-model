@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pyhydro"
+version = "0.2.0"
+description = "Basin-first watershed delineation into mini-catchments, with CAMELS-style attributes and forcings, fed by data_ingestion"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "pandas",
+    "pyyaml",
+    "pydantic>=2",
+    "scipy",
+    "psutil",  # peak-memory report in run.json
+    "rasterio",
+    "geopandas>=1.0",
+    "shapely>=2",
+    "pyproj",
+    "pyogrio",
+    "pyflwdir>=0.5.11",
+    # affine 3 is no longer a namedtuple and numba (inside pyflwdir) cannot type it
+    "affine<3",
+]
+
+[project.optional-dependencies]
+ml = ["torch", "torch_geometric", "matplotlib", "folium", "branca"]
+dev = ["pytest", "ruff"]
+
+[project.scripts]
+pyhydro = "pyhydro.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"pyhydro.data" = ["*.csv"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E741", "B905", "UP038"]

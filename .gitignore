@@ -1,0 +1,14 @@
+.venv/
+outputs/
+*.tif
+*.gpkg
+*.parquet
+__pycache__/
+.ipynb_checkpoints/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+logs/
+outputs_90m
+outputs_parts
+notebooks.bak

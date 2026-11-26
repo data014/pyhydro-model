@@ -1,0 +1,419 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pyhydro Pipeline Explained</title>
+<style>
+  :root {
+    --bg: #fbfaf7; --surface: #ffffff; --ink: #1d1f23; --muted: #5d636e; --line: #e3e0d9;
+    --accent: #1f6f8b; --accent-soft: #e4f0f4; --warn: #a4501a; --warn-soft: #fbeee4;
+    --ok: #2f7a3f; --ok-soft: #e6f3e8; --bad: #a83232; --bad-soft: #f8e6e6;
+    --river: #2b78c5; --trib: #7fb2e5; --code-bg: #f2f0ea;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #15171a; --surface: #1d2024; --ink: #e8e6e1; --muted: #a2a8b1; --line: #33373d;
+      --accent: #6cb8d4; --accent-soft: #1c3038; --warn: #e3a06e; --warn-soft: #3a2a1e;
+      --ok: #7cc58a; --ok-soft: #1e3123; --bad: #e88686; --bad-soft: #3a2222;
+      --river: #6aaef0; --trib: #3f6f9e; --code-bg: #25282d;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #15171a; --surface: #1d2024; --ink: #e8e6e1; --muted: #a2a8b1; --line: #33373d;
+    --accent: #6cb8d4; --accent-soft: #1c3038; --warn: #e3a06e; --warn-soft: #3a2a1e;
+    --ok: #7cc58a; --ok-soft: #1e3123; --bad: #e88686; --bad-soft: #3a2222;
+    --river: #6aaef0; --trib: #3f6f9e; --code-bg: #25282d;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 16px/1.6 "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif; }
+  main { max-width: 920px; margin: 0 auto; padding: 32px 16px 80px; }
+  h1 { font-size: 1.9rem; line-height: 1.25; margin: 0 0 8px; }
+  h2 { font-size: 1.4rem; margin: 56px 0 12px; padding-top: 8px; border-top: 1px solid var(--line); }
+  h3 { font-size: 1.1rem; margin: 28px 0 8px; }
+  p, li { max-width: 72ch; }
+  .lede { color: var(--muted); font-size: 1.05rem; margin: 0 0 20px; }
+  nav.toc { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px 18px; }
+  nav.toc ol { margin: 6px 0; padding-left: 20px; }
+  a { color: var(--accent); }
+  code { font-family: Consolas, "Cascadia Mono", Menlo, monospace; font-size: .9em; background: var(--code-bg);
+    padding: 1px 5px; border-radius: 4px; }
+  pre { background: var(--code-bg); padding: 12px 14px; border-radius: 8px; overflow-x: auto; font-size: .88rem; }
+  pre code { background: none; padding: 0; }
+  .callout { border-left: 4px solid var(--accent); background: var(--accent-soft); padding: 10px 16px;
+    border-radius: 0 8px 8px 0; margin: 16px 0; }
+  .callout.warn { border-color: var(--warn); background: var(--warn-soft); }
+  .table-wrap { overflow-x: auto; margin: 12px 0; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+  table { border-collapse: collapse; width: 100%; font-size: .92rem; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { background: var(--code-bg); font-weight: 600; white-space: nowrap; }
+  tr:last-child td { border-bottom: 0; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .tag { display: inline-block; font-size: .78rem; font-weight: 600; padding: 1px 8px; border-radius: 99px; white-space: nowrap; }
+  .tag.snap { background: var(--warn-soft); color: var(--warn); }
+  .tag.coord { background: var(--bad-soft); color: var(--bad); }
+  .tag.rain { background: var(--accent-soft); color: var(--accent); }
+  .cards { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); margin: 16px 0; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .card h4 { margin: 0 0 6px; font-size: 1rem; }
+  .card p { margin: 0; font-size: .93rem; }
+  ol.steps { list-style: none; counter-reset: s; padding: 0; margin: 16px 0; }
+  ol.steps > li { counter-increment: s; position: relative; padding: 14px 16px 14px 60px; margin: 0 0 12px;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 10px; max-width: none; }
+  ol.steps > li::before { content: counter(s); position: absolute; left: 16px; top: 14px; width: 30px; height: 30px;
+    border-radius: 50%; background: var(--accent); color: var(--bg); font-weight: 700; display: grid; place-items: center; }
+  ol.steps > li h4 { margin: 0 0 4px; font-size: 1.02rem; }
+  ol.steps > li p, ol.steps > li ul { margin: 4px 0; }
+  .why { color: var(--muted); font-size: .92rem; }
+  figure { margin: 18px 0; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+  figure svg { width: 100%; height: auto; display: block; }
+  figcaption { color: var(--muted); font-size: .88rem; margin-top: 6px; }
+  .stage { font-size: .8rem; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--accent); margin: 28px 0 4px; }
+  .svg-ink { fill: var(--ink); } .svg-muted { fill: var(--muted); }
+  .svg-line { stroke: var(--muted); } .svg-river { stroke: var(--river); } .svg-trib { stroke: var(--trib); }
+  .svg-bad { fill: var(--bad); } .svg-ok { fill: var(--ok); } .svg-pt { fill: var(--ink); }
+  footer { margin-top: 56px; color: var(--muted); font-size: .85rem; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>How pyhydro builds a gauge's data, and why some gauges are flagged</h1>
+<p class="lede">A plain-language walk through the whole chain: from raw downloads to the lumped static attributes and
+daily forcings of each CWC gauge. It starts with the four selected gauges that came out flagged <code>suspect</code>,
+then explains every step of the pipeline.</p>
+
+<nav class="toc">
+  <strong>Contents</strong>
+  <ol>
+    <li><a href="#suspect">Why four gauges are flagged suspect</a></li>
+    <li><a href="#pipeline">The pipeline, step by step</a></li>
+    <li><a href="#settings">The settings that matter</a></li>
+  </ol>
+</nav>
+
+<!-- ============================================================ -->
+<h2 id="suspect">1. Why four gauges are flagged suspect</h2>
+
+<h3>What "suspect" means</h3>
+<p>A river can't carry away more water than falls as rain on its catchment. pyhydro checks this with the
+<strong>runoff ratio</strong>:</p>
+<p style="text-align:center"><strong>runoff ratio = water measured at the gauge ÷ rain falling on the delineated catchment</strong></p>
+<p>The ratio is usually between 0.1 and 0.7, because a large part of the rain evaporates. Above 1, the river carries
+more water than its catchment receives. pyhydro flags a gauge as <code>suspect</code> when:</p>
+<ul>
+  <li>the ratio is above <strong>1.5</strong>; or</li>
+  <li>more than half of its daily readings are implausible for the delineated area (more than 500 mm/day); or</li>
+  <li>its watershed disagrees with the CAMELS-IND catchment of the same station.</li>
+</ul>
+<p>A ratio above 1.5 almost always means <strong>the catchment pyhydro drew is too small</strong>. Less often, the
+rainfall data is too low.</p>
+
+<h3>The four gauges</h3>
+<p>For each gauge, the <em>minimum area needed</em> is the catchment it would need if every drop of rain ran off
+(runoff ratio = 1). The real catchment must be larger than that.</p>
+<div class="table-wrap">
+<table>
+  <thead><tr>
+    <th>Gauge</th><th class="num">Delineated</th><th class="num">Mean flow</th><th class="num">Rain</th>
+    <th class="num">Runoff ratio</th><th class="num">Minimum area needed</th><th>Cause</th>
+  </tr></thead>
+  <tbody>
+    <tr><td><code>018-SRDCBE</code> Paramakudi<br><span class="why">Vaigai, basin 17</span></td>
+      <td class="num">17.6 km²</td><td class="num">1.4 m³/s</td><td class="num">2.25 mm/d</td>
+      <td class="num">3.15</td><td class="num">54 km²</td><td><span class="tag snap">snapped to a tributary</span></td></tr>
+    <tr><td><code>023-LGDHYD</code> Saradaput<br><span class="why">Kolab / Sabari, basin 03</span></td>
+      <td class="num">591 km²</td><td class="num">157.6 m³/s</td><td class="num">4.31 mm/d</td>
+      <td class="num">5.35</td><td class="num">3,158 km²</td><td><span class="tag snap">snapped to a tributary</span></td></tr>
+    <tr><td><code>008-MDBURLA</code> Sundergarh<br><span class="why">Digi, basin 08</span></td>
+      <td class="num">158 km²</td><td class="num">81.6 m³/s</td><td class="num">3.58 mm/d</td>
+      <td class="num">13.45</td><td class="num">1,968 km²</td><td><span class="tag coord">coordinates off</span></td></tr>
+    <tr><td><code>002-SWRDKOCHI</code> Perumannu<br><span class="why">Valapattanam, basin 15</span></td>
+      <td class="num">1,018 km²</td><td class="num">120.7 m³/s</td><td class="num">5.49 mm/d</td>
+      <td class="num">1.90</td><td class="num">1,899 km²</td><td><span class="tag rain">rainfall too low</span></td></tr>
+  </tbody>
+</table>
+</div>
+
+<h3>Cause 1: the snap missed the main river (Paramakudi, Saradaput)</h3>
+<p>CWC gives gauge coordinates rounded to 0.01°, which is about 1 km. So a reported point usually sits <em>near</em>
+the river, not on it. pyhydro moves ("snaps") each gauge onto the river network as follows:</p>
+<ol>
+  <li>Look for river cells within <strong>1.5 km</strong> of the reported point.</li>
+  <li>Only if there are <strong>none at all</strong>, look again within 3 km.</li>
+  <li>Among the cells found, keep those draining at least half as much as the largest one (the "main stem"), and
+  take the one closest to the reported point.</li>
+</ol>
+<p>The weak spot is step 2. If even a small stream lies inside 1.5 km, the search stops there. A main river just
+beyond 1.5 km is never seen, and the gauge is placed on the small stream, which drains far less water.</p>
+
+<figure>
+<svg viewBox="0 0 640 300" role="img" aria-labelledby="snapTitle snapDesc">
+  <title id="snapTitle">Snapping miss</title>
+  <desc id="snapDesc">The reported gauge point has a small tributary inside the 1.5 km search circle, and the main river
+  just outside it. The snap picks the tributary.</desc>
+  <circle cx="260" cy="150" r="150" fill="none" class="svg-line" stroke-width="1.2" stroke-dasharray="2 5" opacity=".7"/>
+  <circle cx="260" cy="150" r="75" fill="none" class="svg-line" stroke-width="1.5" stroke-dasharray="6 5"/>
+  <path d="M 30 262 Q 300 232 620 252" fill="none" class="svg-river" stroke-width="7" stroke-linecap="round"/>
+  <path d="M 150 18 C 200 110, 200 200, 318 240" fill="none" class="svg-trib" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="260" cy="150" r="6" class="svg-pt"/>
+  <text x="272" y="146" class="svg-ink" font-size="13" font-weight="600">reported CWC point</text>
+  <circle cx="210" cy="150" r="7" class="svg-bad"/>
+  <text x="70" y="128" class="svg-ink" font-size="13">snapped here:</text>
+  <text x="70" y="145" class="svg-ink" font-size="13">small tributary</text>
+  <circle cx="296" cy="242" r="7" class="svg-ok"/>
+  <text x="330" y="226" class="svg-ink" font-size="13">should be here: main river</text>
+  <text x="338" y="84" class="svg-muted" font-size="12">1.5 km search radius</text>
+  <text x="404" y="30" class="svg-muted" font-size="12">3 km: searched only if 1.5 km finds nothing</text>
+  <text x="40" y="288" class="svg-muted" font-size="12">main river</text>
+  <text x="120" y="16" class="svg-muted" font-size="12">tributary</text>
+</svg>
+<figcaption>Schematic, not to scale. At Paramakudi the largest river cell within 1.5 km drains 14 km², while the
+Vaigai (about 5,700 km²) is 1.82 km away. At Saradaput the largest cell within 1.5 km drains 589 km², while the main
+river (4,430 km²) is 1.70 km away.</figcaption>
+</figure>
+
+<p>Moving each gauge to the main river makes its numbers sensible:</p>
+<ul>
+  <li><strong>Saradaput:</strong> on the 4,430 km² river, the runoff ratio drops from 5.35 to about
+  <strong>0.71</strong>. That is plausible for the very wet Koraput hills.</li>
+  <li><strong>Paramakudi:</strong> on the Vaigai, it drops from 3.15 to about <strong>0.01</strong>. That is very
+  low, but the lower Vaigai is heavily regulated by dams and irrigation tanks, and the regional median is only
+  0.12.</li>
+</ul>
+
+<h3>Cause 2: the coordinates don't belong to this river (Sundergarh)</h3>
+<p>This gauge snapped correctly, only 163 m from the reported point. The trouble is that no river near that point
+can carry 81.6 m³/s on average:</p>
+<ul>
+  <li>The largest river within <strong>10 km</strong> drains only 803 km², but the flow needs at least 1,968 km².</li>
+  <li>The nearest river large enough drains 4,746 km² and lies <strong>24.7 km</strong> away. With that area the
+  runoff ratio would be 0.41, close to the Mahanadi median (0.43).</li>
+  <li>CWC lists the river as "Digi", a small stream.</li>
+</ul>
+<p>So the reported coordinates and the discharge record don't belong together. Either the coordinates are wrong, or
+the record is from a gauge on the larger river. Snapping can't fix this: someone has to check the true station
+location (CWC / India-WRIS station sheet) before overriding it.</p>
+
+<h3>Cause 3: the rainfall is too low, not the catchment (Perumannu)</h3>
+<p>Perumannu snapped 182 m from its reported point, onto the only large river around (about 1,000 km²; nothing
+larger within 10 km). Two checks support that its watershed is right:</p>
+<ul>
+  <li><strong>The basin boundary doesn't cut the catchment.</strong> Half of the watershed edge lies on the CWC
+  basin boundary (the Western Ghats crest). But all 8 Cauvery mini-catchments on the other side of that border
+  drain into the Cauvery, so the boundary follows the real divide.</li>
+  <li><strong>The whole west coast shows the same pattern.</strong> West-flowing basins have runoff ratios near or
+  above 1 as a group, which no real catchment can sustain over decades. East of the Ghats the ratios are normal:</li>
+</ul>
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Basin</th><th class="num">Gauges</th><th class="num">Median runoff ratio</th><th class="num">Gauges above 1</th></tr></thead>
+  <tbody>
+    <tr><td>14 West flowing, Tapi to Tadri</td><td class="num">20</td><td class="num"><strong>1.07</strong></td><td class="num">11</td></tr>
+    <tr><td>15 West flowing, Tadri to Kanyakumari</td><td class="num">51</td><td class="num"><strong>0.85</strong></td><td class="num">20</td></tr>
+    <tr><td>08 Mahanadi</td><td class="num">53</td><td class="num">0.43</td><td class="num">18</td></tr>
+    <tr><td>03 Godavari</td><td class="num">139</td><td class="num">0.32</td><td class="num">13</td></tr>
+    <tr><td>05 Cauvery</td><td class="num">57</td><td class="num">0.20</td><td class="num">8</td></tr>
+    <tr><td>17 East flowing, Pennar to Kanyakumari</td><td class="num">32</td><td class="num">0.12</td><td class="num">2</td></tr>
+  </tbody>
+</table>
+</div>
+<p>The IMD rainfall grid is 0.25° (about 27 km). It smooths out the very heavy rain on the steep Western Ghats
+slopes, so it under-reads rainfall there. Perumannu's watershed is probably fine. Its <em>forcing</em> is biased low,
+like that of every west-coast gauge. Keep this in mind when training on west-coast gauges.</p>
+
+<h3>How to fix them</h3>
+<p>Coordinate corrections go into <code>configs/gauge_overrides.csv</code>; then re-run the basin. Suggested points
+on the main river, the nearest point of the D8 river that is large enough:</p>
+<pre><code>station_code,lon,lat,note
+018-SRDCBE,78.5767,9.5598,moved 1.8 km onto the Vaigai main stem (snap had taken a 14 km2 tributary)
+023-LGDHYD,82.1288,18.6210,moved 1.7 km onto the Kolab/Sabari main stem (snap had taken a 589 km2 tributary)</code></pre>
+<ul>
+  <li><strong>Check first.</strong> Look at both points on a map before adding them. At Saradaput a 5,062 km² reach
+  also lies within 3 km, so confirm which side of the confluence the gauge is on.</li>
+  <li><strong>Sundergarh:</strong> don't move it until the true location is confirmed. The 4,746 km² river point
+  (83.2141, 21.9795) is a lead to check, not an answer.</li>
+  <li><strong>Perumannu:</strong> leave it as it is.</li>
+</ul>
+<div class="callout warn">
+  <strong>Beyond these four.</strong> 66 of the 801 delineated gauges are flagged <code>suspect</code>, often small
+  catchments on the plains, where the same snapping miss is likely. A lasting fix in <code>snapping.py</code> would
+  also try the 3 km radius when the 1.5 km search finds only small streams, and take the larger river when it fits
+  the recorded flow. The 121 Ganga stations from the selection have no streamflow, so they can never be flagged.
+  Check their areas by hand.
+</div>
+
+<!-- ============================================================ -->
+<h2 id="pipeline">2. The pipeline, step by step</h2>
+<p>There are three stages. <strong>data_ingestion</strong> downloads national data and cuts it by basin.
+<strong>pyhydro</strong> draws catchments for every gauge and computes their attributes and forcings.
+<strong>work/build_dataset.py</strong> collects the lumped gauge data into one dataset.</p>
+
+<p class="stage">Stage A: data_ingestion (getting the raw data)</p>
+<ol class="steps">
+  <li><h4>Download five national datasets</h4>
+    <ul>
+      <li><strong>Elevation:</strong> SRTM, 30 m.</li>
+      <li><strong>Land cover:</strong> ESA WorldCover 2021, 10 m.</li>
+      <li><strong>Soil:</strong> FAO HWSD v2, about 1 km.</li>
+      <li><strong>Weather:</strong> IMD daily rainfall (0.25°) and min/max temperature (1°), 1951 onwards.</li>
+      <li><strong>Discharge:</strong> CWC daily records for 692 gauges, from a local cleaned database.</li>
+    </ul>
+    <p class="why">Downloads resume if interrupted, and each file is checked against its expected size.</p></li>
+  <li><h4>Cut everything by CWC basin</h4>
+    <p>Each raster is cropped to each of the 25 CWC basins, and pixels outside the basin polygon are blanked. Each
+    gauge goes to the basin named in the CWC metadata, and its daily discharge goes into the basin's table, with one
+    value per day.</p></li>
+</ol>
+
+<p class="stage">Stage B: pyhydro (one basin at a time)</p>
+<ol class="steps">
+  <li><h4>Check the inputs</h4>
+    <p>Before any heavy work, pyhydro confirms that every file exists and opens. It also checks that the rasters
+    cover the basin, that the land-cover classes are valid, and that soil units are in the soil table. It
+    re-reads one year of IMD data and compares it with data_ingestion's own basin average.</p>
+    <p class="why">Why: a missing or broken file stops the run in seconds instead of after an hour.</p></li>
+
+  <li><h4>Put all maps on one common 30 m grid</h4>
+    <p>Elevation, land cover and soil come on different grids. They are all re-projected onto one 30 m grid in an
+    <em>equal-area</em> projection centred on the basin, so every cell has the same, exact area. Elevation is
+    smoothly interpolated. Land cover and soil take the value of the pixel under each cell's centre, so no class
+    is invented.</p>
+    <p class="why">Why: statistics such as "% cropland upstream of the gauge" need every layer cell-for-cell
+    aligned.</p></li>
+
+  <li><h4>Mask the basin</h4>
+    <p>Cells outside the CWC basin polygon are switched off, so the basin's edges follow the CWC boundary.</p></li>
+
+  <li><h4>Make water flow downhill (conditioning)</h4>
+    <ul>
+      <li><strong>Fill the pits.</strong> Real DEMs have small pits, often errors, where water would get stuck.
+      They are filled up to their spill level (priority-flood method).</li>
+      <li><strong>Flow directions.</strong> Each cell then points to its steepest downhill neighbour, one of 8
+      (the <em>D8</em> rule).</li>
+      <li><strong>Upstream area.</strong> Following these arrows, pyhydro adds up how much land drains through
+      every cell.</li>
+    </ul>
+    <p class="why">Why: upstream area is the backbone of everything after this. A big number means a big river.</p></li>
+
+  <li><h4>Snap each gauge onto the river</h4>
+    <p>Each CWC gauge point is moved to a nearby river cell, using the 1.5 km / 3 km / main-stem rule described in
+    <a href="#suspect">section 1</a>. Checked coordinates from <code>configs/gauge_overrides.csv</code> replace the
+    CWC ones first. A gauge can also be rejected:</p>
+    <ul>
+      <li><code>outside_basin</code>: it lies outside the basin polygon;</li>
+      <li><code>not_snapped</code>: there is no river within 3 km;</li>
+      <li><code>duplicate_outlet_cell</code>: two gauges land on the same cell, and the closer one keeps it.</li>
+    </ul></li>
+
+  <li><h4>Cut the basin into mini-catchments</h4>
+    <ul>
+      <li><strong>Parents.</strong> The basin outlet, other sea mouths, and every snapped gauge each get the land
+      between them and the next outlets upstream.</li>
+      <li><strong>Pfafstetter split.</strong> Each such piece is split with the Pfafstetter scheme into up to 9 units:
+      4 big tributaries and the 5 stretches of main river between them.</li>
+      <li><strong>Merge small units.</strong> Units under 15 km² are merged into the unit downstream.</li>
+    </ul>
+    <p class="why">Result: <strong>every gauge is the outlet of exactly one mini-catchment</strong>, and every
+    mini-catchment knows which one it drains into.</p></li>
+
+  <li><h4>Build the network and the streams</h4>
+    <p>Mini-catchment ids are ranked by size (<code>…00001</code> is the basin outlet), and each one gets its
+    downstream neighbour (<code>down_mini_id</code>). pyhydro checks that the links never loop and that areas add
+    up. Cells draining more than 5 km² become the stream network, with Strahler order.</p></li>
+
+  <li><h4>Draw each gauge's watershed</h4>
+    <p>A gauge's watershed is simply <strong>all mini-catchments upstream of its outlet</strong>
+    (<code>upstream_mini_ids</code>), plus the list of other gauges nested inside it. Check: the summed area must
+    equal the upstream area at the snapped cell.</p></li>
+
+  <li><h4>Compute the static attributes (lumped over the watershed)</h4>
+    <p>These come straight from the watershed's own cells, not by averaging the mini-catchment rows.</p>
+    <div class="cards">
+      <div class="card"><h4>topo</h4><p>Area, elevation and slope (mean, median, min, max), stream length,
+        drainage density, longest flow path, outlet location. Source: SRTM.</p></div>
+      <div class="card"><h4>land</h4><p>Share of trees, crops, built-up, grass/shrub, bare, water and snow; the
+        dominant cover; SCS curve number from land cover × soil group. Source: ESA WorldCover.</p></div>
+      <div class="card"><h4>soil</h4><p>Sand, silt, clay, gravel, bulk density and organic carbon for topsoil
+        (0–20 cm) and subsoil (20–100 cm); water-holding capacity; hydrologic soil groups A–D. Source: HWSD.</p></div>
+      <div class="card"><h4>geol</h4><p>Permeability, porosity, and the share of crystalline, volcanic, carbonate,
+        sedimentary and unconsolidated rock. Source: GLHYMPS 2.</p></div>
+      <div class="card"><h4>anth</h4><p>Number of dams, total storage, years built, and their main uses
+        (irrigation, hydropower, supply, flood). Source: GRanD.</p></div>
+      <div class="card"><h4>clim</h4><p>Mean rain and PET, aridity, frequency and length of heavy and dry spells,
+        their season, and mean temperatures. Computed from the forcings below.</p></div>
+    </div></li>
+
+  <li><h4>Compute the daily forcings (dynamic data)</h4>
+    <ul>
+      <li><strong>Read the data.</strong> pyhydro reads the IMD files directly for 1967–2025.</li>
+      <li><strong>Average over the watershed.</strong> Each IMD grid cell counts in proportion to how much of it lies
+      inside the watershed. If a cell has no data on some day, the others are re-weighted.</li>
+      <li><strong>Derived columns.</strong> <code>tavg</code> is the mean of the daily max and min. <code>pet</code>
+      is Hargreaves–Samani evaporation demand, computed per grid cell first and then averaged.</li>
+    </ul>
+    <p class="why">Output: one file per gauge with rainfall, tmax, tmin, tavg and pet for every day.</p></li>
+
+  <li><h4>Quality-check the streamflow and flag gauges</h4>
+    <p>Daily discharge is cleaned: sentinel values (−999), negative values, and values above 500 mm/day over the
+    watershed are set to empty, and the raw value is kept alongside. Streamflow signatures (<code>hydro</code>) and
+    the runoff ratio are computed, and the gauge is marked <code>suspect</code> if it fails the test in section 1.
+    Every check of the run is logged in <code>checks.csv</code> as PASS / WARN / FAIL.</p></li>
+
+  <li><h4>Very large basins: work part by part</h4>
+    <p>Godavari and Ganga are too big for memory at 30 m (the Ganga alone would need about 117 GB). They are
+    processed one CWC sub-basin at a time:</p>
+    <ul>
+      <li>a quick 90 m pass finds where rivers cross from one part to the next;</li>
+      <li>the parts run from upstream to downstream;</li>
+      <li>each part passes its inflow on like an upstream gauge;</li>
+      <li>the pieces are stitched back into one network.</li>
+    </ul>
+    <p>A test on the Mahanadi, run both whole and in parts, gave the same gauge areas within 0.03 % and the same
+    attributes within 0.1 %.</p></li>
+</ol>
+
+<p class="stage">Stage C: work/build_dataset.py (the lumped gauge dataset)</p>
+<ol class="steps">
+  <li><h4>Collect and package</h4>
+    <ul>
+      <li><strong>Gather.</strong> The script gathers every gauge from all finished basins: the 692 CWC gauges
+      plus the 121 Ganga stations, 813 in total, of which 801 have data.</li>
+      <li><strong>Match the selection.</strong> It matches your selected station codes, ignoring stray spaces.</li>
+      <li><strong>Leave out streamflow.</strong> It drops everything derived from streamflow.</li>
+      <li><strong>Write.</strong> It writes the static attributes (one wide table plus one file per group) and one
+      daily forcing file per gauge.</li>
+      <li><strong>Report.</strong> <code>status.csv</code> says, for every gauge, what is present and why not.</li>
+    </ul></li>
+</ol>
+
+<!-- ============================================================ -->
+<h2 id="settings">3. The settings that matter</h2>
+<p>All are set in <code>configs/pyhydro.yaml</code>.</p>
+<div class="table-wrap">
+<table>
+  <thead><tr><th>Setting</th><th class="num">Value</th><th>What it controls</th></tr></thead>
+  <tbody>
+    <tr><td><code>grid.resolution_m</code></td><td class="num">30 m</td><td>cell size of the common grid</td></tr>
+    <tr><td><code>streams.threshold_km2</code></td><td class="num">5 km²</td><td>smallest drainage area counted as a stream (also the smallest snap target)</td></tr>
+    <tr><td><code>snapping.radius_m</code></td><td class="num">1,500 m</td><td>first search radius around a gauge</td></tr>
+    <tr><td><code>snapping.radius_max_m</code></td><td class="num">3,000 m</td><td>second radius, used only when the first finds no stream</td></tr>
+    <tr><td><code>snapping.mainstem_uparea_frac</code></td><td class="num">0.5</td><td>a candidate counts as main stem if it drains at least half of the largest candidate</td></tr>
+    <tr><td><code>partition.min_unit_area_km2</code></td><td class="num">15 km²</td><td>smaller mini-catchments are merged downstream</td></tr>
+    <tr><td><code>partition.pfafstetter.depth</code></td><td class="num">1</td><td>at most 9 units per piece between outlets</td></tr>
+    <tr><td><code>period</code></td><td class="num">1967–2025</td><td>forcing and streamflow period</td></tr>
+    <tr><td><code>streamflow.qc_max_mm_per_day</code></td><td class="num">500</td><td>daily discharge above this, over the watershed, is implausible</td></tr>
+    <tr><td><code>runoff_ratio_max</code></td><td class="num">1.5</td><td>above this, the gauge is <code>suspect</code></td></tr>
+  </tbody>
+</table>
+</div>
+
+<footer>
+  Sources: <code>docs/delineation.md</code>, <code>docs/attributes.md</code>, <code>src/pyhydro/snapping.py</code>,
+  <code>src/pyhydro/run.py</code>, and the diagnostics run on <code>outputs/*/basin.gpkg</code> on 24 Nov 2026.
+  Full formulas and references are in <code>docs/attributes.md</code>.
+</footer>
+</main>
+</body>
+</html>

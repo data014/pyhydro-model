@@ -88,7 +88,7 @@ class Config:
     # --- training ---
     learning_rate: float = 5e-4
     weight_decay: float = 1e-3          # AdamW
-    max_epochs: int = 10
+    max_epochs: int = 30
     batch_size: int = 256               # target days (365-day windows) per optimiser step
     early_stop_patience: int = 50
     lr_reduce_factor: float = 0.5       # ReduceLROnPlateau multiplier

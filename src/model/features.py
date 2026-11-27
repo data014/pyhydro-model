@@ -1,4 +1,5 @@
-"""Model inputs: the daily forcing (optional rain lags / rolling means), scaling, torch tensors.
+"""Model inputs: the daily forcing (optional rain lags / rolling means, rain-window sums and the Antecedent
+Precipitation Index, see `PRECIP_WINDOW_PRESETS` / `api_*` in settings), scaling, torch tensors.
 
 No calendar inputs: the model sees the forcing of the previous `seq_length` days (training.windows).
 Scaling is `sklearn.preprocessing.StandardScaler` (z = (x - mean) / std, population std; a constant column
@@ -10,7 +11,10 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 import torch
+from scipy.signal import lfilter
 from sklearn.preprocessing import StandardScaler
+
+from .settings import PRECIP_WINDOW_PRESETS
 
 
 def shift_by_days(array, days):
@@ -30,11 +34,31 @@ def rolling_mean(array, days):
     return out / np.minimum(np.arange(1, array.shape[1] + 1), days)
 
 
+def window_sum(array, first_lag, last_lag):
+    """Sum over lags first_lag .. last_lag, where lag 1 is day t itself: days t - last_lag + 1 .. t - first_lag + 1.
+    Causal; the first days sum what exists (days before the record count as 0)."""
+    n_days = array.shape[1]
+    csum = np.zeros((array.shape[0], n_days + 1))
+    csum[:, 1:] = np.cumsum(array, axis=1, dtype="float64")      # csum[:, i] = sum of days < i
+    t = np.arange(n_days)
+    end = np.clip(t - first_lag + 2, 0, None)                     # exclusive
+    start = np.clip(t - last_lag + 1, 0, None)
+    return csum[:, end] - csum[:, start]
+
+
+def antecedent_precipitation_index(array, k):
+    """API_t = P_t + k * API_{t-1}, run once in time order over the whole record (API before day 0 = 0), so it
+    carries over the split boundaries. Same units as P (mm)."""
+    return lfilter([1.0], [1.0, -k], np.asarray(array, dtype="float64"), axis=1)
+
+
 def build_dynamic_inputs(data, cfg):
-    """Forcing (+ optional lags / rolling means) -> ([N, T, Fd] float32, ordered names)."""
+    """Forcing (+ optional lags / rolling means, rain windows, API) -> ([N, T, Fd] float32, ordered names).
+    With a rain-window preset on, the raw `cfg.precip_column` is replaced by the windows (P_1 is that column)."""
     n_units, n_days = data.n_units, data.n_days
     by_name = {name: data.dynamic_raw[..., j] for j, name in enumerate(cfg.dynamic_feature_names)}
-    names = list(cfg.dynamic_feature_names)
+    windows = PRECIP_WINDOW_PRESETS[cfg.precip_window_preset] if cfg.precip_window_preset else {}
+    names = [name for name in cfg.dynamic_feature_names if not (windows and name == cfg.precip_column)]
 
     for column in cfg.lagged_columns:
         for days in cfg.lag_days:
@@ -44,9 +68,19 @@ def build_dynamic_inputs(data, cfg):
             by_name[f"{column}_mean{days}d"] = rolling_mean(by_name[column], days)
             names.append(f"{column}_mean{days}d")
 
+    if windows or cfg.api_enabled:
+        rain = by_name[cfg.precip_column]
+    for name, (first_lag, last_lag) in windows.items():
+        by_name[name] = window_sum(rain, first_lag, last_lag)
+        names.append(name)
+    if cfg.api_enabled:
+        by_name["API"] = antecedent_precipitation_index(rain, cfg.api_decay)
+        names.append("API")
+
     dynamic = np.stack([by_name[name] for name in names], axis=-1).astype("float32")   # [N, T, Fd]
     assert dynamic.shape == (n_units, n_days, len(names))
-    assert max(cfg.lag_days + cfg.rolling_mean_days, default=0) < cfg.seq_length, \
+    window_lags = [last_lag for _, last_lag in windows.values()]
+    assert max(cfg.lag_days + cfg.rolling_mean_days + window_lags, default=0) < cfg.seq_length, \
         "a lag or window reaches past the input window"
     return dynamic, names
 

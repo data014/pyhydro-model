@@ -7,7 +7,7 @@ name = "pyhydro"
 version = "0.2.0"
 description = "Basin-first watershed delineation into mini-catchments, with CAMELS-style attributes and forcings, fed by data_ingestion"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = [
     "numpy",
     "pandas",
@@ -23,10 +23,13 @@ dependencies = [
     "pyflwdir>=0.5.11",
     # affine 3 is no longer a namedtuple and numba (inside pyflwdir) cannot type it
     "affine<3",
+    "pyarrow",   # parquet outputs
+    "networkx",
+    "openpyxl",  # gridded forcing sheets (.xlsx)
 ]
 
 [project.optional-dependencies]
-ml = ["torch", "torch_geometric", "matplotlib", "folium", "branca"]
+ml = ["torch", "torch_geometric", "scikit-learn", "matplotlib", "folium", "branca", "ipykernel"]
 dev = ["pytest", "ruff"]
 
 [project.scripts]
@@ -43,7 +46,7 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]

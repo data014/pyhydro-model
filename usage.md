@@ -1,6 +1,7 @@
 # Usage
 
-All commands run in PowerShell from `D:\IITD\pyhydro` with the project venv active (`.venv\Scripts\Activate.ps1`).
+All commands run in PowerShell from `D:\IITD\pyhydro-main` with the project venv active
+(`venv_pyhydro\Scripts\Activate.ps1`; set it up with uv as in [README.md](README.md#run-it)).
 A basin is chosen by its CWC id (`bacode`): `06` Subernarekha, `11` Sabarmati, `04` Krishna, `2A` Ganga, …
 
 ## 1. Make sure the inputs exist (data_ingestion)
@@ -14,14 +15,14 @@ cd D:\IITD\data_ingestion
 python run_ingestion.py --basins 11                       # all datasets for basin 11
 python run_ingestion.py --datasets lulc --basins 11       # only one dataset (dem, lulc, soil, forcings, streamflow)
 python validate.py --basins 11                            # ingestion QA (removes the ingestion_validation WARN)
-cd D:\IITD\pyhydro
+cd D:\IITD\pyhydro-main
 ```
 
 Only `basin.geojson` is missing (error `basin.geojson: No such file or directory`):
 
 ```powershell
 cd D:\IITD\data_ingestion
-D:\IITD\pyhydro\.venv\Scripts\python -c "from ingest import basins as B; B.write_basin_vectors()"
+D:\IITD\pyhydro-main\venv_pyhydro\Scripts\python -c "from ingest import basins as B; B.write_basin_vectors()"
 ```
 
 Gauges that aren't in data_ingestion yet (coordinates only, no streamflow) can be added with

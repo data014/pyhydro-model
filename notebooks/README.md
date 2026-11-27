@@ -10,7 +10,11 @@ The only difference is what a **node** is:
 
 **Run:**
 1. Build the basin folder with `pyhydro run`, which writes `outputs/<basin_id>_<name>/`.
-2. Open a notebook on the `pyhydro_venv` kernel.
+2. Open a notebook on the `venv_pyhydro` kernel. It needs the `ml` extra (torch, scikit-learn, matplotlib, ...):
+   `uv pip install --python venv_pyhydro\Scripts\python.exe -e ".[dev,ml]"`, then register it once with
+   `venv_pyhydro\Scripts\python -m ipykernel install --user --name venv_pyhydro --display-name "venv_pyhydro (Python 3.12)"`.
+   Plain PyPI gives the CPU build of torch on Windows; for an NVIDIA GPU, install torch from the matching CUDA index
+   first (for example `uv pip install --python venv_pyhydro\Scripts\python.exe torch --index-url https://download.pytorch.org/whl/cu128`).
 3. Set `basin` and `station_code` in the `Config` cell, then run all cells.
 
 The notebooks put `src/` on `sys.path` themselves. Training runs on the GPU when torch sees one. One epoch takes
@@ -81,6 +85,15 @@ plots / export              models/<station_code>/<DLSTM|LLSTM>_<code>_S<seed>_*
 The inputs are rain, mean temperature and PET (`dynamic_feature_names`). There are no calendar inputs (no month or
 day-of-year cycle, no time trend), and no lags by default. The LSTM gets seasonality and delays from the 365-day
 history itself. Rain lags and rolling means can still be switched on with `lag_days` and `rolling_mean_days`.
+
+**Rain windows and API.** `precip_window_preset` (defined in `PRECIP_WINDOW_PRESETS`, `src/model/settings.py`)
+replaces the raw rain column with rain sums over lag ranges. Lag 1 is the observation day $t$, whose forcing feeds
+$Q_{t+1}$. The presets are `NONOVERLAP_30` (P_1, P_2_3, P_4_7, P_8_30), `NONOVERLAP_90` (default: adds P_31_90),
+`NONOVERLAP_180` (adds P_91_180), `CUMULATIVE_1_2_3_7_30_90` (P_1, P_2, P_3, P_7, P_30, P_90: the sum over the
+last N days) and `None` (keep the raw rain). With `api_enabled` (default on), the Antecedent Precipitation Index
+$API_t = P_t + k\,API_{t-1}$ (mm) is added as well, with $k$ = `api_decay` ∈ {0.80, 0.85, 0.90, 0.95, 0.98}
+(default 0.95). It is run once over the whole record, so it carries over split boundaries without a reset. Like
+every input, it is standardised afterwards with the training-day scaler.
 
 **Input window and target** (`seq_length` = 365). For a target day $d$:
 

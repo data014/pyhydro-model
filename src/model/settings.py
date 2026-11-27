@@ -13,6 +13,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]                  # the pyhydro repository
 OUTPUTS_DIR = ROOT / "outputs"                              # pyhydro basin folders: <basin_id>_<name>/
 
+# Rain-window presets: feature name -> (first_lag, last_lag), the rain summed over those lags (mm).
+# Lag 1 is the observation day t (its forcing predicts Q_{t+1}); lag k is day t - k + 1.
+# Non-overlapping windows sum disjoint lag ranges; cumulative windows are (1, N), the last N days.
+PRECIP_WINDOW_PRESETS = {
+    "NONOVERLAP_30": {"P_1": (1, 1), "P_2_3": (2, 3), "P_4_7": (4, 7), "P_8_30": (8, 30)},
+    "NONOVERLAP_90": {"P_1": (1, 1), "P_2_3": (2, 3), "P_4_7": (4, 7), "P_8_30": (8, 30), "P_31_90": (31, 90)},
+    "NONOVERLAP_180": {"P_1": (1, 1), "P_2_3": (2, 3), "P_4_7": (4, 7), "P_8_30": (8, 30), "P_31_90": (31, 90),
+                       "P_91_180": (91, 180)},
+    "CUMULATIVE_1_2_3_7_30_90": {"P_1": (1, 1), "P_2": (1, 2), "P_3": (1, 3), "P_7": (1, 7),
+                                 "P_30": (1, 30), "P_90": (1, 90)},
+}
+# Antecedent Precipitation Index, API_t = P_t + k * API_{t-1}: the supported decay factors k
+API_DECAY_FACTORS = (0.80, 0.85, 0.90, 0.95, 0.98)
+
 
 @dataclass
 class Config:
@@ -44,6 +58,12 @@ class Config:
     lag_days: list = field(default_factory=list)                # optional rain lags (k days ago); [] = none
     lagged_columns: list = field(default_factory=lambda: ["prcp(mm/day)"])
     rolling_mean_days: list = field(default_factory=list)       # optional means over the last k days; [] = none
+    # rain windows and API, built from `precip_column` (mm/day). With a preset on, the raw rain column is
+    # replaced by the windows (P_1 is the same day's rain).
+    precip_column: str = "prcp(mm/day)"
+    precip_window_preset: str = "NONOVERLAP_90"     # a key of PRECIP_WINDOW_PRESETS, or None = no windows
+    api_enabled: bool = True                        # add the Antecedent Precipitation Index (mm) as an input
+    api_decay: float = 0.95                         # k, one of API_DECAY_FACTORS
 
     # --- static features (one value per node) ---
     use_static_features: bool = True    # False: the LSTM sees dynamic inputs only
@@ -68,7 +88,7 @@ class Config:
     # --- training ---
     learning_rate: float = 5e-4
     weight_decay: float = 1e-3          # AdamW
-    max_epochs: int = 200
+    max_epochs: int = 10
     batch_size: int = 256               # target days (365-day windows) per optimiser step
     early_stop_patience: int = 50
     lr_reduce_factor: float = 0.5       # ReduceLROnPlateau multiplier
@@ -93,6 +113,10 @@ class Config:
     def __post_init__(self):
         self.outputs_dir = Path(self.outputs_dir)
         assert self.unit_level in ("mini", "gauge"), f"unit_level must be 'mini' or 'gauge', got {self.unit_level!r}"
+        assert self.precip_window_preset is None or self.precip_window_preset in PRECIP_WINDOW_PRESETS, \
+            f"precip_window_preset must be None or one of {list(PRECIP_WINDOW_PRESETS)}, got {self.precip_window_preset!r}"
+        assert self.api_decay in API_DECAY_FACTORS, \
+            f"api_decay must be one of {API_DECAY_FACTORS}, got {self.api_decay!r}"
 
     @property
     def basin_dir(self) -> Path:

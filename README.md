@@ -27,8 +27,16 @@ Only two hand-made tables live here, in `configs/`: `data_split.json` (training 
 
 ## Run it
 
+Set up the environment with [uv](https://docs.astral.sh/uv/) (Python 3.12, pinned in `.python-version`). GDAL comes
+bundled in the `rasterio` and `pyogrio` wheels, so conda is not needed:
+
+```powershell
+uv venv venv_pyhydro --python 3.12
+uv pip install --python venv_pyhydro\Scripts\python.exe -e ".[dev]"   # ".[dev,ml]" for the model notebooks, see notebooks/README.md
+venv_pyhydro\Scripts\activate
+```
+
 ```bash
-pip install -e .
 pyhydro check configs/pyhydro.yaml --basin 06                  # check the inputs of basin 06 (Subernarekha)
 pyhydro run   configs/pyhydro.yaml --basin 06                  # build everything -> outputs/06_subernarekha/
 pyhydro run   configs/pyhydro.yaml --basin 06 --save-rasters   # also keep the 30 m rasters (large)

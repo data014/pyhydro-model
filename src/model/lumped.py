@@ -88,7 +88,7 @@ def nested_gauge_scores(model, inputs, data, target, cfg, predicted_cms) -> pd.D
     for nested_gauge in data.nested_gauges:
         area_ratio = float(gauges.loc[nested_gauge, "area_km2"]) / data.catchment_area_km2
         forcing, dates = read_forcing(data.basin_dir / "gauges" / "forcings" / f"{nested_gauge}.csv",
-                                      cfg.start_date, cfg.dynamic_feature_names)
+                                      cfg.start_date, cfg.dynamic_feature_names, cfg.end_date)
         assert dates.equals(data.dates), f"{nested_gauge}: forcing dates differ from the target gauge's"
         nested_dynamic, _ = build_dynamic_inputs(replace(data, dynamic_raw=forcing[None]), cfg)
         if inputs.dynamic_scaler is not None:

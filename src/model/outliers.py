@@ -10,8 +10,6 @@ from dataclasses import dataclass, replace
 import numpy as np
 import pandas as pd
 
-from .target import SPLITS
-
 
 @dataclass
 class OutlierReport:
@@ -60,20 +58,22 @@ def treat_outliers(data, cfg):
     # --- report (scored days only: after warm-up) ---
     after_warmup = np.arange(data.n_days) >= cfg.seq_length
     summary = []
-    for name in SPLITS:
+    for name in cfg.splits:
         raw_mask = has_observation & (split_of_day == name) & after_warmup
         used_mask = new_has_observation & (split_of_day == name) & after_warmup
         flow = observed_cms[raw_mask]
-        sq_dev = (flow - flow.mean()) ** 2
+        sq_dev = (flow - flow.mean()) ** 2 if flow.size else flow
         summary.append({
             "split": name, "n_obs": int(raw_mask.sum()),
             "n_above": int((raw_mask & is_above).sum()),
             "n_outlier_treated": int((raw_mask & is_treated).sum()),
             "n_used": int(used_mask.sum()),
             "pct_variance_above": (100 * sq_dev[flow > upper_threshold].sum() / sq_dev.sum()
-                                   if name in cfg.outlier_apply_to else np.nan),   # nan: split left untouched
+                                   if name in cfg.outlier_apply_to and sq_dev.sum() > 0
+                                   else np.nan),                                 # nan: split left untouched
             "n_zero": int((flow == 0).sum()), "n_negative": int((flow < 0).sum()),
-            "max_raw": flow.max(), "max_used": new_observed_cms[used_mask].max()})
+            "max_raw": flow.max() if flow.size else np.nan,
+            "max_used": new_observed_cms[used_mask].max() if used_mask.any() else np.nan})
     flagged = pd.DataFrame({"date": dates, "split": split_of_day, "observed_cms": observed_cms,
                             "action": cfg.outlier_action})[is_treated]
 

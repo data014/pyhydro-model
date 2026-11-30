@@ -86,15 +86,6 @@ The inputs are rain, mean temperature and PET (`dynamic_feature_names`). There a
 day-of-year cycle, no time trend), and no lags by default. The LSTM gets seasonality and delays from the 365-day
 history itself. Rain lags and rolling means can still be switched on with `lag_days` and `rolling_mean_days`.
 
-**Rain windows and API.** `precip_window_preset` (defined in `PRECIP_WINDOW_PRESETS`, `src/model/settings.py`)
-replaces the raw rain column with rain sums over lag ranges. Lag 1 is the observation day $t$, whose forcing feeds
-$Q_{t+1}$. The presets are `NONOVERLAP_30` (P_1, P_2_3, P_4_7, P_8_30), `NONOVERLAP_90` (default: adds P_31_90),
-`NONOVERLAP_180` (adds P_91_180), `CUMULATIVE_1_2_3_7_30_90` (P_1, P_2, P_3, P_7, P_30, P_90: the sum over the
-last N days) and `None` (keep the raw rain). With `api_enabled` (default on), the Antecedent Precipitation Index
-$API_t = P_t + k\,API_{t-1}$ (mm) is added as well, with $k$ = `api_decay` ∈ {0.80, 0.85, 0.90, 0.95, 0.98}
-(default 0.95). It is run once over the whole record, so it carries over split boundaries without a reset. Like
-every input, it is standardised afterwards with the training-day scaler.
-
 **Input window and target** (`seq_length` = 365). For a target day $d$:
 
 $$
@@ -245,6 +236,38 @@ With `save_outputs=True`, a run writes `outputs/<basin_id>_<name>/models/<statio
 | `_hydrograph.png`, `_scatter.png`, `_peakflow.png`, `_training_curve.png`, `_gauge_map.png` | figures |
 
 A pyhydro rerun does not delete these files; a model rerun with the same seed overwrites them.
+
+## 8. Basin runner (every gauge of a basin, several seeds)
+
+`src/model/basin_runner.py` runs the pipeline above without a notebook. It has two phases, and each one overwrites
+its own outputs in `outputs/<basin_id>_<name>/models/basin_run/`:
+
+```
+venv_pyhydro\Scripts\python -m model.basin_runner --basin 04 --phase all        # select, then train
+venv_pyhydro\Scripts\python -m model.basin_runner --basin 04 --phase train --models LLSTM --epochs 30 --seeds 1 2 3 4 5
+```
+
+| phase | what it does | writes |
+|---|---|---|
+| `select` | keeps gauges with status `ok` and observed discharge on **more than** `--threshold` (0.8) of the days in `--availability-start` – `--availability-end` (1985-01-01 – 2005-12-31) | `selected_gauges.csv`, `selection_config.json` |
+| `train` | trains each model (`--models`, default LLSTM and DLSTM), selected gauge and seed (`--seeds`, default 1–5) for exactly `--epochs` (30) epochs | `<MODEL>_results.xlsx`, `training_config.json`; per run `models/<code>/<MODEL>_<code>_S<seed>_{final.pt,history.csv,config.json}` |
+
+- **Splits.** The splits are train 1985-06-01 – 1996-05-31 and test 1996-06-01 – 2006-05-31. There is **no
+  validation split**. The first training year only feeds the 365-day input windows, so the scored training days are
+  1986-06-01 – 1996-05-31. The outlier threshold comes from the training days only. The minimum record
+  (`min_obs_per_split`) is checked on train only.
+- **Training** (`training.fit_fixed_epochs`). The runner uses the same minibatch loop as `fit`, at a constant
+  learning rate, with no early stop and no checkpoint selection. It keeps the **final epoch**. After each epoch the
+  model predicts the training days only. The test years are never run.
+- **`<MODEL>_results.xlsx`**, sheet `results`, one row per gauge, with columns `Gauge_ID`, `NSE_s1..s5`,
+  `MAE_s1..s5` and `HNSE_s1..s5`. `s1..s5` follow the order of `--seeds`. NSE and MAE are **training-period**
+  scores of the final epoch. HNSE is the epoch (1-based) with the highest training NSE. A gauge or seed that fails
+  keeps NaN values and is listed in an `errors` sheet. The file is rewritten after every gauge.
+- **Reproducibility.** Each seed seeds Python, numpy and torch, and turns on deterministic torch kernels. Two runs
+  with the same arguments give identical results.
+- **Test evaluation later.** `_final.pt` holds the final-epoch weights. Rebuild the inputs with the saved
+  `_config.json` (`load_gauge_data` → `treat_outliers` → `build_target` → `make_tensors`), then use `build_model`,
+  `model.load_state_dict(torch.load(...))` and `predict`.
 
 ---
 

@@ -32,11 +32,14 @@ def read_table(path):
     return pd.read_csv(path, dtype={c: str for c in ID_COLUMNS})
 
 
-def read_forcing(path, start, columns):
-    """-> ([T, F] float32 from `start` on, DatetimeIndex) of one forcings/<id>.csv."""
+def read_forcing(path, start, columns, end=None):
+    """-> ([T, F] float32 from `start` to `end` (inclusive; None = end of file), DatetimeIndex) of one
+    forcings/<id>.csv."""
     table = pd.read_csv(path)
     dates = pd.to_datetime(table[DATE_COLUMNS])
     keep = (dates >= pd.Timestamp(start)).to_numpy()
+    if end is not None:
+        keep = keep & (dates <= pd.Timestamp(end)).to_numpy()
     return table.loc[keep, columns].to_numpy("float32"), pd.DatetimeIndex(dates[keep])
 
 
@@ -203,7 +206,7 @@ def load_gauge_data(cfg) -> GaugeData:
     columns = list(dict.fromkeys(cfg.dynamic_feature_names + [RAIN]))
     arrays, dates = [], None
     for path in forcing_paths:
-        values, node_dates = read_forcing(path, cfg.start_date, columns)
+        values, node_dates = read_forcing(path, cfg.start_date, columns, cfg.end_date)
         assert dates is None or node_dates.equals(dates), f"{path.name}: dates differ from the other nodes"
         arrays.append(values)
         dates = node_dates

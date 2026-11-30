@@ -145,3 +145,45 @@ def fit(model, inputs, data, target, cfg):
     print(f"best epoch {best['epoch']} (by validation {selected} {best['val_score']:.3f}): "
           f"MAE {best['val_mae']:.2f} m3/s, NSE {best['val_nse']:.3f}")
     return model, pd.DataFrame(history)
+
+
+def fit_fixed_epochs(model, inputs, target, cfg, epochs, verbose=True):
+    """Train for exactly `epochs` epochs with no validation set; returns (final-epoch model, history).
+
+    Same minibatch loop as `fit` (AdamW, gradient clipping, `cfg.loss_function`) but a constant learning rate,
+    no early stop and no checkpoint selection: the model returned is the one after the last epoch. After each
+    epoch the model predicts the training days only (eval mode) for the train MAE / NSE of the history; no
+    other split is ever run. History `epoch` is 1-based (1 .. epochs)."""
+    loss_function = build_loss(cfg, inputs)
+    train_mask = target.split_masks["train"]
+    train_day_index = np.flatnonzero(train_mask)
+    test_mask = target.split_masks.get("test")
+    assert test_mask is None or not (train_mask & test_mask).any(), "training days overlap the test split"
+    model.to(DEVICE)
+    dynamic, static = inputs.dynamic_tensor.to(DEVICE), inputs.static_tensor.to(DEVICE)
+    target_cms = inputs.target_tensor.to(DEVICE)
+    train_days = torch.from_numpy(train_day_index).to(DEVICE)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
+
+    history, start_time = [], time.time()
+    if verbose:
+        print(f"{len(train_days)} training samples, {epochs} epochs, batch {cfg.batch_size}, device {DEVICE}")
+    for epoch in range(1, epochs + 1):
+        model.train()
+        for batch in train_days[torch.randperm(len(train_days)).to(DEVICE)].split(cfg.batch_size):
+            q_gauge, _ = model(windows(dynamic, batch, cfg.seq_length), static)
+            observed = target_cms[batch]
+            optimizer.zero_grad()
+            loss = loss_function(q_gauge, observed, torch.ones_like(observed))
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), cfg.gradient_clip_norm)
+            optimizer.step()
+
+        train_cms, _ = predict(model, inputs, train_day_index)      # training days only
+        train_mae, train_nse = mae_and_nse(train_cms, target, "train")
+        history.append({"epoch": epoch, "train_mae": train_mae, "train_nse": train_nse,
+                        "lr": optimizer.param_groups[0]["lr"], "seconds": round(time.time() - start_time, 1)})
+        if verbose and (epoch == 1 or epoch == epochs or epoch % 10 == 0):
+            print(f"  epoch {epoch:3d} | train MAE {train_mae:9.2f} | train NSE {train_nse:7.3f} | "
+                  f"{time.time() - start_time:5.0f}s")
+    return model, pd.DataFrame(history)

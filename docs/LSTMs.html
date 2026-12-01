@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLSTM and DLSTM Architectures</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --card: #ffffff; --ink: #1d1f21; --muted: #5d6368; --line: #d9dbd6;
+    --common: #eef0ec; --l: #0f766e; --l-bg: #e6f4f2; --d: #b45309; --d-bg: #fdf1e3;
+    --lag: #6d28d9; --lag-bg: #f1ebfd; --code: #eceee9;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16181a; --card: #1f2224; --ink: #e8e9e6; --muted: #a3a9ae; --line: #383c3f;
+      --common: #262a2c; --l: #4fd1c5; --l-bg: #163230; --d: #f6ad55; --d-bg: #3a2a15;
+      --lag: #c4b5fd; --lag-bg: #2b2342; --code: #2c3033;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px 16px 48px; background: var(--bg); color: var(--ink);
+         font: 15px/1.55 system-ui, "Segoe UI", Arial, sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; }
+  h1 { margin: 0 0 4px; font-size: 26px; }
+  h2 { font-size: 18px; margin: 0 0 6px; }
+  h3 { font-size: 15px; margin: 0 0 6px; }
+  p { margin: 6px 0; }
+  .sub { color: var(--muted); }
+  code, .shape, .eq { font-family: Consolas, "Cascadia Mono", monospace; font-size: 13px; }
+  code { background: var(--code); padding: 1px 4px; border-radius: 3px; }
+  .common { background: var(--common); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 10px; }
+  .box { background: var(--card); border: 1px solid var(--line); border-top: 4px solid; border-radius: 8px;
+         padding: 12px 14px; min-width: 0; }
+  .box.l { border-top-color: var(--l); }
+  .box.d { border-top-color: var(--d); }
+  .box h3 .tag { font-size: 12px; font-weight: 700; padding: 1px 7px; border-radius: 10px; margin-right: 6px; }
+  .l .tag, .head.l { background: var(--l-bg); color: var(--l); }
+  .d .tag, .head.d { background: var(--d-bg); color: var(--d); }
+  .head { padding: 12px 14px; border-radius: 8px; font-weight: 700; }
+  .head span { display: block; font-weight: 400; font-size: 13px; color: var(--ink); }
+  .shape { display: block; background: var(--code); border-radius: 5px; padding: 7px 9px; margin: 7px 0 0;
+           overflow-x: auto; white-space: pre; }
+  .eq { background: var(--card); border: 1px solid var(--line); border-radius: 5px; padding: 8px 10px; margin-top: 8px;
+        overflow-x: auto; white-space: pre; }
+  .lag { background: var(--lag-bg); border-left: 3px solid var(--lag); border-radius: 4px; padding: 6px 9px;
+         margin-top: 8px; font-size: 13.5px; overflow-x: auto; }
+  .lag b { color: var(--lag); }
+  .arrow { text-align: center; font-size: 22px; color: var(--muted); line-height: 1.2; margin: 6px 0; }
+  .arrows { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .num { display: inline-block; background: var(--ink); color: var(--bg); border-radius: 50%; width: 24px; height: 24px;
+         text-align: center; line-height: 24px; font-size: 13px; margin-right: 8px; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; margin-top: 8px; background: var(--card); font-size: 14px; }
+  th, td { border: 1px solid var(--line); padding: 6px 9px; text-align: left; vertical-align: top; }
+  th { background: var(--code); }
+  ul { margin: 6px 0; padding-left: 20px; }
+  .flow { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; }
+  .flow span { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; font-size: 13.5px; }
+  .flow i { color: var(--muted); font-style: normal; }
+  .section-gap { margin-top: 26px; }
+  @media (max-width: 760px) {
+    .pair { grid-template-columns: 1fr; }
+    .arrows { grid-template-columns: 1fr; }
+    .arrows div + div { display: none; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<h1>LLSTM and DLSTM Architectures</h1>
+<p class="sub">Daily rainfall–runoff models in <code>src/model/</code>. Left: lumped. Right: discretized.
+Full-width blocks apply to both.</p>
+
+<div class="common">
+  <h2>The idea</h2>
+  <p>Both are <b>the same network</b> (class <code>DiscretizedLSTM</code> in <code>model.py</code>). The only difference is
+  what a <b>node</b> is. LLSTM treats the whole watershed as <b>one node</b>. DLSTM splits it into
+  <b>N mini-catchments</b>, runs one <b>shared</b> LSTM on each, and adds their flows at the gauge. There is no
+  routing and no message passing between minis.</p>
+  <div class="flow">
+    <span>forcing + statics</span><i>→</i><span>scale</span><i>→</i><span>input window</span><i>→</i>
+    <span>LSTM (32)</span><i>→</i><span>last hidden state</span><i>→</i><span>dropout</span><i>→</i>
+    <span>head 32 → 1</span><i>→</i><span>exp</span><i>→</i><span>× area factor</span><i>→</i><span>sum → Q</span>
+  </div>
+</div>
+
+<div class="pair">
+  <div class="head l">LLSTM — lumped<span><code>unit_level="gauge"</code> · 1 node = the whole watershed</span></div>
+  <div class="head d">DLSTM — discretized<span><code>unit_level="mini"</code> · N nodes = the gauge's mini-catchments</span></div>
+</div>
+
+<div class="common section-gap">
+  <h2>Symbols and the running example</h2>
+  <p>Every shape below was traced on the real code for gauge <b>06 / 009-erdbwn</b> (14,132 km²).</p>
+  <div class="scroll"><table>
+    <tr><th>symbol</th><th>meaning</th><th>value here</th></tr>
+    <tr><td><code>N</code></td><td>number of nodes</td><td>LLSTM 1 · DLSTM 38</td></tr>
+    <tr><td><code>T</code></td><td>days loaded (1985-06-01 … 2006-05-31, basin runner)</td><td>7670</td></tr>
+    <tr><td><code>B</code></td><td>target days in one training batch</td><td>256</td></tr>
+    <tr><td><code>L</code></td><td>time steps in one input window</td><td>365 &nbsp;(lags version: 1)</td></tr>
+    <tr><td><code>F</code></td><td>dynamic features per step</td><td>3 &nbsp;(lags version: 367)</td></tr>
+    <tr><td><code>S</code></td><td>static features per node</td><td>LLSTM 0 · DLSTM 7</td></tr>
+    <tr><td><code>H</code></td><td>LSTM hidden size</td><td>32</td></tr>
+  </table></div>
+  <p>The main shapes are for the <b>sequence version</b> (<code>basin_runner</code>).</p>
+  <div class="lag"><b>Lags version</b> (<code>basin_runner_lags</code>): purple notes like this one show what changes.
+  The network layers are the same; only the input shape is different.</div>
+</div>
+
+<!-- STEP 1 -->
+<div class="common section-gap">
+  <h2><span class="num">1</span>Load daily data</h2>
+  <p><b>Dynamic</b> (changes daily): rain <code>prcp</code>, mean temperature <code>tavg</code>, evaporation demand
+  <code>pet</code>. <b>Target</b>: observed discharge <code>Q</code> at the gauge, in m³/s. The target is the same for both models.</p>
+</div>
+<div class="pair">
+  <div class="box l">
+    <h3><span class="tag">L</span>Catchment-average forcing</h3>
+    <p>One file: <code>gauges/forcings/&lt;code&gt;.csv</code>.</p>
+    <span class="shape">dynamic  [N=1, T=7670, 3]
+Q        [T=7670]</span>
+    <p><b>Statics: off</b> in the basin runner. With one node, scaling would turn every static into 0.</p>
+    <span class="shape">static   [1, S=0]</span>
+  </div>
+  <div class="box d">
+    <h3><span class="tag">D</span>Forcing per mini-catchment</h3>
+    <p>One file per mini: <code>forcings/&lt;mini_id&gt;.csv</code>.</p>
+    <span class="shape">dynamic  [N=38, T=7670, 3]
+Q        [T=7670]</span>
+    <p><b>7 statics per mini:</b> area, mean elevation, mean slope, longest flow path, drainage density,
+    relative travel time to the gauge, curve number.</p>
+    <span class="shape">static   [38, S=7]</span>
+  </div>
+</div>
+
+<div class="arrows"><div class="arrow">↓</div><div class="arrow">↓</div></div>
+
+<!-- STEP 2 -->
+<div class="common">
+  <h2><span class="num">2</span>Clean and scale</h2>
+  <ul>
+    <li>Training days with <code>Q</code> above the 99.9th percentile of training flow are removed from the loss and
+    the scores. Test days are not touched.</li>
+    <li>Each input is standardised: <code>x_scaled = (x − mean) / std</code>.</li>
+    <li>Dynamic inputs use the mean and std of <b>training days</b> only (all nodes pooled). Statics are scaled
+    <b>across the nodes</b>.</li>
+    <li><code>Q</code> is <b>not</b> scaled, so loss and errors stay in m³/s. Shapes do not change in this step.</li>
+  </ul>
+</div>
+
+<div class="arrows"><div class="arrow">↓</div><div class="arrow">↓</div></div>
+
+<!-- STEP 3 -->
+<div class="common">
+  <h2><span class="num">3</span>Cut one input window per target day</h2>
+  <p>One training sample = one target day <code>d</code>. A batch picks 256 shuffled days and cuts a window for each.</p>
+  <div class="eq">sequence version:   days d−365 … d−1   →   Q(d)        (day d's weather is NOT seen)
+                    each step = [ prcp, tavg, pet ]</div>
+  <div class="lag"><b>Lags version:</b> one step per target day, holding
+  <code>[P(d), tavg(d), pet(d), P(d−1), P(d−2), …, P(d−364)]</code> = 367 numbers. Day <code>d</code>'s weather
+  <b>is</b> seen. <code>L = 1</code>, <code>F = 367</code>.</div>
+</div>
+<div class="pair">
+  <div class="box l">
+    <h3><span class="tag">L</span>Batch window</h3>
+    <span class="shape">[N, B, L, F] = [1, 256, 365, 3]</span>
+    <div class="lag"><b>Lags:</b> <code>[1, 256, 1, 367]</code></div>
+  </div>
+  <div class="box d">
+    <h3><span class="tag">D</span>Batch window</h3>
+    <span class="shape">[N, B, L, F] = [38, 256, 365, 3]</span>
+    <div class="lag"><b>Lags:</b> <code>[38, 256, 1, 367]</code></div>
+  </div>
+</div>
+
+<div class="arrows"><div class="arrow">↓</div><div class="arrow">↓</div></div>
+
+<!-- STEP 4 -->
+<div class="common">
+  <h2><span class="num">4</span>Attach statics and flatten nodes into the batch</h2>
+  <p>The statics of a node are copied onto every time step and joined to the dynamic features. Then <code>N</code> and
+  <code>B</code> are merged, so each <b>(node, target day)</b> pair is one independent sequence. This is how one set of
+  weights serves every node.</p>
+  <div class="eq">[N, B, L, F]  +  static [N, S] copied to [N, B, L, S]   →   [N, B, L, F+S]   →   [N·B, L, F+S]</div>
+</div>
+<div class="pair">
+  <div class="box l">
+    <h3><span class="tag">L</span>Nothing to attach</h3>
+    <span class="shape">[1, 256, 365, 3+0]
+→ [256, 365, 3]</span>
+    <div class="lag"><b>Lags:</b> <code>[256, 1, 367]</code></div>
+  </div>
+  <div class="box d">
+    <h3><span class="tag">D</span>7 statics attached</h3>
+    <span class="shape">[38, 256, 365, 3+7]
+→ [38·256 = 9728, 365, 10]</span>
+    <div class="lag"><b>Lags:</b> <code>[9728, 1, 374]</code></div>
+  </div>
+</div>
+
+<div class="arrows"><div class="arrow">↓</div><div class="arrow">↓</div></div>
+
+<!-- STEP 5 -->
+<div class="common">
+  <h2><span class="num">5</span>LSTM encoder (1 layer, 32 hidden units)</h2>
+  <p>The LSTM reads the window one day at a time. It keeps a memory <code>c</code> (what it stores) and an output
+  <code>h</code> (what it shows). Both are 32 numbers and <b>start at zero for every sample</b>.</p>
+  <div class="eq">i = sigmoid(Wi·x + Ui·h_prev + bi)     input gate:  how much new information to store
+f = sigmoid(Wf·x + Uf·h_prev + bf)     forget gate: how much old memory to keep
+g = tanh   (Wg·x + Ug·h_prev + bg)     candidate:   the new information
+o = sigmoid(Wo·x + Uo·h_prev + bo)     output gate: how much memory to show
+
+c = f * c_prev + i * g                 [32]
+h = o * tanh(c)                        [32]</div>
+  <p>The forget-gate bias starts at 3, so <code>f ≈ 0.95</code> at the start of training and the memory fades slowly.</p>
+</div>
+<div class="pair">
+  <div class="box l">
+    <h3><span class="tag">L</span>256 sequences</h3>
+    <span class="shape">in   [256, 365, 3]
+out  [256, 365, 32]</span>
+    <p>Weights: <code>W</code> is 128×3, <code>U</code> is 128×32 (4 gates × 32 = 128).</p>
+  </div>
+  <div class="box d">
+    <h3><span class="tag">D</span>9728 sequences, shared weights</h3>
+    <span class="shape">in   [9728, 365, 10]
+out  [9728, 365, 32]</span>
+    <p>Weights: <code>W</code> is 128×10, <code>U</code> is 128×32. Minis never exchange information.</p>
+  </div>
+</div>
+<div class="lag"><b>Lags version — important:</b> there is only <b>one step</b>, and <code>h_prev = c_prev = 0</code>.
+So <code>f * c_prev = 0</code> and <code>U·h_prev = 0</code>. The forget gate and all <code>U</code> weights (4,096) have
+<b>no effect</b>, and there is no memory over time. The layer reduces to <code>h = o * tanh(i * g)</code>, a gated
+feed-forward layer over the 367 inputs.</div>
+
+<div class="arrows"><div class="arrow">↓</div><div class="arrow">↓</div></div>
+
+<!-- STEP 6 -->
+<div class="common">
+  <h2><span class="num">6</span>Keep only the last step, then dropout</h2>
+  <p>The state after the last day summarises the whole window. During training, dropout sets 30% of these 32 numbers
+  to zero at random to limit overfitting. During evaluation, dropout is off.</p>
+</div>
+<div class="pair">
+  <div class="box l"><span class="shape">[256, 365, 32] → [256, 32]</span></div>
+  <div class="box d"><span class="shape">[9728, 365, 32] → [9728, 32]</span></div>
+</div>
+
+<div class="arrows"><div class="arrow">↓</div><div class="arrow">↓</div></div>
+
+<!-- STEP 7 -->
+<div class="common">
+  <h2><span class="num">7</span>Head and exp: one runoff value per node</h2>
+  <p>A small two-layer network turns the 32 numbers into one number <code>z</code>. Then
+  <code>q = exp(min(z, 10))</code>. This keeps runoff positive and puts no practical ceiling on flood peaks.
+  <code>q</code> is a runoff depth in <b>mm/day</b>.</p>
+  <div class="eq">h [32]  →  Linear 32→32  →  ReLU  →  Linear 32→1  →  z  →  exp  →  q ≥ 0</div>
+</div>
+<div class="pair">
+  <div class="box l">
+    <h3><span class="tag">L</span>One q for the watershed</h3>
+    <span class="shape">[256, 32] → [256, 32] → [256, 1]
+reshape → q [N=1, B=256]</span>
+  </div>
+  <div class="box d">
+    <h3><span class="tag">D</span>One q per mini</h3>
+    <span class="shape">[9728, 32] → [9728, 32] → [9728, 1]
+reshape → q [N=38, B=256]</span>
+  </div>
+</div>
+
+<div class="arrows"><div class="arrow">↓</div><div class="arrow">↓</div></div>
+
+<!-- STEP 8 -->
+<div class="common">
+  <h2><span class="num">8</span>Convert mm/day to m³/s and add up at the gauge</h2>
+  <p>1 mm/day over 1 km² equals 1/86.4 m³/s. Each node has a fixed, non-trainable factor
+  <code>to_cms</code> (shape <code>[N, 1]</code>):</p>
+  <div class="eq">to_cms_i = (A_i / Σ A) × A_catchment / 86.4          (gauge_aggregation = "area_weighted")
+Q(d)     = Σ_i  q_i(d) × to_cms_i</div>
+</div>
+<div class="pair">
+  <div class="box l">
+    <h3><span class="tag">L</span>One factor</h3>
+    <span class="shape">to_cms = 14132 / 86.4 = 163.565
+contribution [1, 256]
+Q = that one row → [256]</span>
+  </div>
+  <div class="box d">
+    <h3><span class="tag">D</span>38 factors, then sum</h3>
+    <span class="shape">to_cms [38, 1]   (sum = 163.565)
+contribution [38, 256]
+Q = sum over 38 minis → [256]</span>
+    <p>The contributions add up exactly to <code>Q</code>, so each mini's share can be mapped.</p>
+  </div>
+</div>
+
+<div class="arrows"><div class="arrow">↓</div><div class="arrow">↓</div></div>
+
+<!-- STEP 9 -->
+<div class="common">
+  <h2><span class="num">9</span>Compare with observed Q and learn</h2>
+  <p>The loss uses only the gauge total. DLSTM gets <b>no per-mini observations</b>: it has to work out each mini's share
+  from the summed flow.</p>
+  <div class="eq">loss = mean | Q_predicted − Q_observed |       (MAE, m³/s, over the 256 days)
+loss → backpropagation → gradient clip (norm 1.0) → AdamW step (lr 5e-4, weight decay 1e-3)</div>
+  <ul>
+    <li>At the start, the last bias is set so that predicted <code>Q</code> is about the mean training flow
+    (here bias ≈ 0.23, so <code>q ≈ 1.26</code> mm/day and <code>Q ≈ 206</code> m³/s).</li>
+    <li>One epoch = all training days once: about 3,647 days here → 15 batches.</li>
+    <li><b>Basin runners:</b> exactly 30 epochs, constant learning rate, no validation set, final epoch kept.
+    Test years are not run.</li>
+    <li><b>Notebooks</b> (<code>training.fit</code>): train / validation / test splits, best validation checkpoint,
+    learning-rate reduction and early stopping.</li>
+  </ul>
+</div>
+
+<!-- PARAMETERS -->
+<div class="common section-gap">
+  <h2>Trainable parameters</h2>
+  <p>LSTM = <code>4 × H × (F+S) + 4 × H × H + 2 × 4 × H</code> (PyTorch keeps two bias vectors).
+  Head = <code>(32×32 + 32) + (32 + 1) = 1,089</code>. The number of nodes <code>N</code> <b>does not</b> change the count.</p>
+</div>
+<div class="pair">
+  <div class="box l">
+    <h3><span class="tag">L</span>LLSTM</h3>
+    <div class="scroll"><table>
+      <tr><th></th><th>inputs per step</th><th>LSTM</th><th>head</th><th>total</th></tr>
+      <tr><td>sequence</td><td>3</td><td>4,736</td><td>1,089</td><td><b>5,825</b></td></tr>
+      <tr><td>lags</td><td>367</td><td>51,328</td><td>1,089</td><td><b>52,417</b></td></tr>
+    </table></div>
+  </div>
+  <div class="box d">
+    <h3><span class="tag">D</span>DLSTM</h3>
+    <div class="scroll"><table>
+      <tr><th></th><th>inputs per step</th><th>LSTM</th><th>head</th><th>total</th></tr>
+      <tr><td>sequence</td><td>10</td><td>5,632</td><td>1,089</td><td><b>6,721</b></td></tr>
+      <tr><td>lags</td><td>374</td><td>52,224</td><td>1,089</td><td><b>53,313</b></td></tr>
+    </table></div>
+  </div>
+</div>
+<p class="sub">Lags totals include the weights that have no effect with one step (see step 5).</p>
+
+<!-- SUMMARY -->
+<div class="common section-gap">
+  <h2>Whole forward pass at a glance (sequence version, B = 256)</h2>
+</div>
+<div class="pair">
+  <div class="box l">
+    <h3><span class="tag">L</span>LLSTM</h3>
+    <span class="shape">window        [1, 256, 365, 3]
+flatten       [256, 365, 3]
+LSTM          [256, 365, 32]
+last + drop   [256, 32]
+head          [256, 1]
+exp (mm/day)  [1, 256]
+× to_cms      [1, 256]   m³/s
+sum nodes     [256]      Q</span>
+  </div>
+  <div class="box d">
+    <h3><span class="tag">D</span>DLSTM</h3>
+    <span class="shape">window        [38, 256, 365, 3]
++ statics     [9728, 365, 10]
+LSTM          [9728, 365, 32]
+last + drop   [9728, 32]
+head          [9728, 1]
+exp (mm/day)  [38, 256]
+× to_cms      [38, 256]  m³/s
+sum nodes     [256]      Q</span>
+  </div>
+</div>
+
+<div class="common section-gap">
+  <h2>What really differs</h2>
+  <div class="scroll"><table>
+    <tr><th></th><th>LLSTM</th><th>DLSTM</th></tr>
+    <tr><td>Rain pattern inside the basin</td><td>averaged away</td><td>kept per mini</td></tr>
+    <tr><td>Catchment properties</td><td>not used</td><td>7 statics tell minis apart</td></tr>
+    <tr><td>Travel time to the gauge</td><td>learned only from the time pattern of inputs</td>
+        <td>same, helped by the <code>relative_travel_time</code> static; no explicit routing</td></tr>
+    <tr><td>Extra output</td><td>none</td><td>contribution of each mini (learned, not observed)</td></tr>
+    <tr><td>Compute per batch</td><td>256 sequences</td><td>N × 256 sequences (38× more here)</td></tr>
+  </table></div>
+  <p class="sub">Source: <code>model.py</code>, <code>training.py</code>, <code>features.py</code>, <code>data.py</code>,
+  <code>settings.py</code>, <code>basin_runner.py</code>, <code>basin_runner_lags.py</code>.</p>
+</div>
+
+</main>
+</body>
+</html>

@@ -14,6 +14,7 @@ One module per concern, in the order a run uses them:
     lumped    -> the gauge as one node: its map and nested-gauge transfer scores
     plots     -> every figure and the folium map
     export    -> save_outputs
+    regional  -> stage-1 regional LLSTM: every selected gauge of a basin as one node of a shared model
 
 Used from notebooks/discretized_lstm.ipynb and notebooks/lumped_lstm.ipynb.
 """

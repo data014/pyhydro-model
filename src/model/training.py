@@ -28,9 +28,10 @@ LOSSES = {
 }
 
 
-def windows(dynamic, days, seq_length):
-    """dynamic [N, T, F], target days [B] -> input windows [N, B, L, F]: days d - L .. d - 1 for each d."""
-    offsets = torch.arange(-seq_length, 0, device=dynamic.device)
+def windows(dynamic, days, seq_length, include_target_day=False):
+    """dynamic [N, T, F], target days [B] -> input windows [N, B, L, F]: days d - L .. d - 1 for each d
+    (d - L + 1 .. d with `include_target_day`)."""
+    offsets = torch.arange(-seq_length, 0, device=dynamic.device) + int(include_target_day)
     return dynamic[:, days[:, None] + offsets]
 
 
@@ -46,7 +47,8 @@ def predict(model, inputs, days=None):
     model.eval()
     with torch.no_grad():
         for batch in np.array_split(days, max(1, int(np.ceil(len(days) * n_units / PREDICT_SEQUENCES)))):
-            q, c = model(windows(dynamic, torch.from_numpy(batch).to(device), inputs.seq_length), static)
+            q, c = model(windows(dynamic, torch.from_numpy(batch).to(device), inputs.seq_length,
+                                 inputs.include_target_day), static)
             q_gauge[batch], contribution[:, batch] = q.cpu().numpy(), c.cpu().numpy()
     return q_gauge, contribution
 
@@ -101,7 +103,7 @@ def fit(model, inputs, data, target, cfg):
     for epoch in range(cfg.max_epochs):
         model.train()
         for batch in train_days[torch.randperm(len(train_days)).to(DEVICE)].split(cfg.batch_size):
-            q_gauge, _ = model(windows(dynamic, batch, cfg.seq_length), static)
+            q_gauge, _ = model(windows(dynamic, batch, cfg.seq_length, cfg.include_target_day), static)
             observed = target_cms[batch]
             optimizer.zero_grad()
             loss = loss_function(q_gauge, observed, torch.ones_like(observed))
@@ -171,7 +173,7 @@ def fit_fixed_epochs(model, inputs, target, cfg, epochs, verbose=True):
     for epoch in range(1, epochs + 1):
         model.train()
         for batch in train_days[torch.randperm(len(train_days)).to(DEVICE)].split(cfg.batch_size):
-            q_gauge, _ = model(windows(dynamic, batch, cfg.seq_length), static)
+            q_gauge, _ = model(windows(dynamic, batch, cfg.seq_length, cfg.include_target_day), static)
             observed = target_cms[batch]
             optimizer.zero_grad()
             loss = loss_function(q_gauge, observed, torch.ones_like(observed))

@@ -52,19 +52,22 @@ class DiscretizedLSTM(nn.Module):
             raise ValueError(f"unknown gauge_aggregation {gauge_aggregation!r}")
         self.register_buffer("to_cms", to_cms[:, None])      # [N, 1]
 
+    def unit_yield(self, x):
+        """x [S, L, Fd + Fs] (S independent sequences) -> local output q [S] >= 0, before the to_cms factor."""
+        h, _ = self.encoder(x)                                                   # [S, L, H]
+        h = self.dropout(h[:, -1])                                               # last step only
+        z = self.contribution_head(h).squeeze(-1)                                # [S]
+        if self.output_activation == "exp":
+            return torch.exp(z.clamp(max=10))                                    # >= 0, no ceiling
+        return F.softplus(z)                                                     # >= 0, linear tail
+
     def forward(self, dynamic, static_features):
         """dynamic [N, B, L, Fd] (B target days, L-day windows), static [N, Fs]
         -> (gauge Q [B], contribution [N, B] m3/s)."""
         n_units, n_days, length, _ = dynamic.shape
         static = static_features[:, None, None, :].expand(-1, n_days, length, -1)
         x = torch.cat([dynamic, static], dim=-1).reshape(n_units * n_days, length, -1)
-        h, _ = self.encoder(x)                                                   # [N*B, L, H]
-        h = self.dropout(h[:, -1])                                               # last step only
-        z = self.contribution_head(h).squeeze(-1).reshape(n_units, n_days)       # [N, B]
-        if self.output_activation == "exp":
-            local = torch.exp(z.clamp(max=10))                                   # >= 0, no ceiling
-        else:
-            local = F.softplus(z)                                                # >= 0, linear tail
+        local = self.unit_yield(x).reshape(n_units, n_days)                      # [N, B]
         contribution_cms = local * self.to_cms
         return contribution_cms.sum(0), contribution_cms
 

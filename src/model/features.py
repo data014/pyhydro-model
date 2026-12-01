@@ -46,9 +46,7 @@ def build_dynamic_inputs(data, cfg):
 
     dynamic = np.stack([by_name[name] for name in names], axis=-1).astype("float32")   # [N, T, Fd]
     assert dynamic.shape == (n_units, n_days, len(names))
-    assert max(cfg.lag_days + cfg.rolling_mean_days, default=0) < cfg.seq_length, \
-        "a lag or window reaches past the input window"
-    return dynamic, names
+    return dynamic, names                       # lags reaching before the record only hit cfg.warmup_days
 
 
 def apply_scaler(array, scaler):
@@ -66,6 +64,7 @@ class ModelInputs:
     seq_length: int                     # input window: day d is predicted from days d - seq_length .. d - 1
     dynamic_scaler: StandardScaler = None   # fitted on training days; None when cfg.scale_inputs is False
     static_scaler: StandardScaler = None    # fitted across the nodes; None when off or no statics
+    include_target_day: bool = False       # True: the window is d - seq_length + 1 .. d
 
 
 def make_tensors(data, target, cfg) -> ModelInputs:
@@ -81,7 +80,7 @@ def make_tensors(data, target, cfg) -> ModelInputs:
             static = apply_scaler(static, static_scaler)
     dynamic_tensor = torch.from_numpy(np.ascontiguousarray(dynamic))
     static_tensor = torch.from_numpy(np.ascontiguousarray(static))
-    print(f"{len(names)} dynamic inputs: {names}")
+    print(f"{len(names)} dynamic inputs: {names if len(names) <= 12 else names[:5] + ['...'] + names[-2:]}")
     static_max = f"{static_tensor.abs().max():.1f}" if static_tensor.numel() else "n/a (statics off)"
     print(f"dynamic {tuple(dynamic.shape)} | static {tuple(static_tensor.shape)} | scaled: {cfg.scale_inputs} | "
           f"max |x| dynamic {dynamic_tensor.abs().max():.1f}, static {static_max}")
@@ -90,14 +89,14 @@ def make_tensors(data, target, cfg) -> ModelInputs:
         target_tensor=torch.tensor(np.nan_to_num(target.observed_cms), dtype=torch.float32),
         train_mask_tensor=torch.tensor(target.split_masks["train"], dtype=torch.float32),
         dynamic_names=names, seq_length=cfg.seq_length,
-        dynamic_scaler=dynamic_scaler, static_scaler=static_scaler)
+        dynamic_scaler=dynamic_scaler, static_scaler=static_scaler, include_target_day=cfg.include_target_day)
 
 
 def _pick_sample(data, cfg, unit_id, date, seed):
     """-> (unit row, day index): given, or a random observed day with a full input window in a random unit."""
     rng = np.random.default_rng(seed)
     if date is None:
-        candidates = np.flatnonzero(data.raw_has_observation & (np.arange(data.n_days) >= cfg.seq_length))
+        candidates = np.flatnonzero(data.raw_has_observation & (np.arange(data.n_days) >= cfg.warmup_days))
         day = int(rng.choice(candidates))
     else:
         day = int(data.dates.get_loc(pd.Timestamp(date)))

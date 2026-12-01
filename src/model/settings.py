@@ -44,6 +44,7 @@ class Config:
     # --- dynamic features (columns of forcings/<id>.csv): forcing only, no calendar inputs ---
     dynamic_feature_names: list = field(default_factory=lambda: ["prcp(mm/day)", "tavg(C)", "pet(mm/day)"])
     seq_length: int = 365                   # input window: forcing of days d-365 .. d-1 -> discharge on day d
+    include_target_day: bool = False        # True: the window ends on day d itself (d-L+1 .. d)
     lag_days: list = field(default_factory=list)                # optional rain lags (k days ago); [] = none
     lagged_columns: list = field(default_factory=lambda: ["prcp(mm/day)"])
     rolling_mean_days: list = field(default_factory=list)       # optional means over the last k days; [] = none
@@ -103,6 +104,11 @@ class Config:
         matches = sorted(p for p in self.outputs_dir.glob(f"{self.basin}_*") if p.is_dir())
         assert len(matches) == 1, f"expected one folder {self.outputs_dir}/{self.basin}_*, found {matches}"
         return matches[0]
+
+    @property
+    def warmup_days(self) -> int:
+        """Days at the start of the record that only feed inputs: a scored day needs its full window and lags."""
+        return self.seq_length + max(self.lag_days + self.rolling_mean_days, default=0) - self.include_target_day
 
     @property
     def save_dir(self) -> Path:

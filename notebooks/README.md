@@ -269,6 +269,91 @@ venv_pyhydro\Scripts\python -m model.basin_runner --basin 04 --phase train --mod
   `_config.json` (`load_gauge_data` → `treat_outliers` → `build_target` → `make_tensors`), then use `build_model`,
   `model.load_state_dict(torch.load(...))` and `predict`.
 
+### Lagged-rain variant (`basin_runner_lags`)
+
+`python -m model.basin_runner_lags --basin 04 --phase all --models LLSTM` takes the same options and does the same
+selection, splits and training. Only the inputs differ. Each target day *d* is one step, not a 365-day sequence:
+`P(d)`, `P(d−1)` … `P(d−364)` (`--precip-lags`), `tavg(d)` and `pet(d)`, which makes 367 features. It includes
+same-day forcing, which the sequence runner does not. The first scored training day is 1986-05-31. It writes to
+`models/basin_run_lags/<MODEL>_lags_results.xlsx` and `models/<code>/<MODEL>-lags_*`, so it never overwrites the
+sequence runner's files.
+
+### Regional pretraining (`regional`): stage 1 of the regional LSTM
+
+```
+venv_pyhydro\Scripts\python -m model.regional --basin 04 --phase all --inputs lags --seeds 1 2 3 4 5
+venv_pyhydro\Scripts\python -m model.regional --basin 04 --phase all --inputs seq  --seeds 1 2 3 4 5
+venv_pyhydro\Scripts\python -m model.regional --basin 06 --phase all --inputs seq --epochs 2 --seeds 1   # smoke test
+```
+
+This runner trains **one LLSTM shared by every selected gauge of the basin**, which is the pretrained model that
+stage 2 fine-tunes per gauge. It takes every option of `basin_runner_lags`, including
+`--phase select|train|all`, plus `--loss nse_star|mae` and `--inputs lags|seq`.
+
+`--inputs` chooses the input logic, and each choice writes to its own folder:
+
+| `--inputs` | inputs per target day *d* | same-day forcing | parameters | folder, file prefix |
+|---|---|---|---|---|
+| `lags` (default) | one step: P(*d*), P(*d*−1) … P(*d*−364), tavg(*d*), PET(*d*); 367 features, as in `basin_runner_lags` | yes | ~52,400 | `models/regional/`, `LLSTM-regional_*` |
+| `seq` | a 365-day sequence of rain, tavg and PET for days *d*−365 … *d*−1, as in `basin_runner` | no | ~5,800 | `models/regional_seq/`, `LLSTM-regional-seq_*` |
+
+The two choices also differ in cost and in where the memory lives:
+- **Cost.** `seq` runs 365 LSTM steps per sample. One regional `seq` epoch costs about as much as one local
+  `basin_runner` epoch over all the gauges together, which is many times more than a `lags` epoch.
+- **Memory.** `lags` runs a single step from an empty state, so the LSTM keeps no memory of its own. Its whole
+  history is the rain-lag columns, and it sees tavg and PET of day *d* only. `seq` builds its own memory of all three
+  forcings.
+
+Whichever variant runs second also writes a comparison into its own folder:
+- `comparison_lags_vs_seq.csv`: ensemble test NSE, KGE and PBIAS of both variants per gauge, and seq − lags.
+- `plots/compare_lags_vs_seq.png`: a paired per-gauge test NSE and KGE plot (lags against seq, with a 1:1 line).
+- The other variant's NSE curve is added to `plots/test_cdf.png`.
+
+Everything else is the same as the basin runners:
+- the gauge selection;
+- the train and test splits, with no validation set;
+- 30 epochs at a constant learning rate, keeping the final epoch;
+- a batch of 256;
+- no statics.
+
+Four things differ from the local runners:
+
+- **Test scoring.** After training, each seed's final weights predict the test years (1996-06-01 – 2006-05-31)
+  once. Nothing is chosen from them: there is no checkpoint and no early stop. **Every reported metric is a test
+  metric.** Training is only monitored, through the per-epoch history. The test record is not outlier-treated.
+
+- **Gauges as nodes.** Each gauge is loaded as in the lags runner, including outliers taken from its own training
+  days. The gauges are then stacked as the $G$ nodes of one `DiscretizedLSTM`. Node $g$'s output is its specific
+  discharge $q_g$ (mm/day), and $Q_g=q_g A_g/86.4$. The gauge sum is not used. The dynamic scaler is fitted over the
+  training days of all gauges.
+- **Batches of (gauge, day) pairs.** A batch is 256 pairs drawn from every observed training pair, so one epoch has
+  about $G\times$ more steps than a local epoch.
+- **NSE\* loss** (Kratzert et al. 2019, the default):
+  $\frac1B\sum w_g(\hat q-q)^2$ with $w_g=1/(\sigma_g+0.1)^2$, where $\sigma_g$ is the standard deviation of
+  gauge $g$'s training specific discharge. Every gauge weighs the same whatever its size. `--loss mae` uses MAE in
+  m³/s instead, where the large gauges dominate.
+
+The output bias starts at the mean specific yield over the gauges. Outputs go to `models/regional/` for `lags` and
+to `models/regional_seq/` for `seq`, where every `LLSTM-regional` prefix below becomes `LLSTM-regional-seq`. Each
+run overwrites only its own folder:
+
+| file | content |
+|---|---|
+| `selected_gauges.csv`, `training_config.json` | the gauge list and the run settings |
+| `LLSTM-regional_test_metrics.xlsx` | sheet `test_metrics`: one row per gauge with `name`, `area_km2`, `n_test_obs`, then `NSE`, `KGE`, `MAE`, `RMSE` and `PBIAS_pct`, each as `_s1.._sN` (per seed) and `_ens` (seed-ensemble mean); sheet `summary`: the median, mean, quartiles and range over gauges of every column; sheet `errors` |
+| `LLSTM-regional_S<seed>_final.pt` | final-epoch weights: the stage-2 starting point |
+| `LLSTM-regional_S<seed>_history.csv` | per epoch: loss, and median and mean training NSE over the gauges |
+| `LLSTM-regional_config.json` | the gauges and their areas, the NSE\* weights, the dynamic scaler (`mean`, `scale`), the input names (367 for `lags`, 3 for `seq`), `seq_length` and the `Config` |
+| `LLSTM-regional_predictions.parquet` | the test days: date, gauge, `scored`, observed, predicted per seed and the ensemble |
+| `plots/` | `training_curve` (loss and median training NSE per epoch); test only: `test_metrics_per_gauge` (NSE bars with seed dots and KGE, plus PBIAS), `test_cdf` (NSE and KGE over gauges), `test_nse_vs_area`, `test_nse_map` (watersheds coloured by test NSE), `test_hydrographs_overview` (the first test year of every gauge), `hydrographs/<code>_test.png` |
+
+**Loading into stage 2.**
+1. Drop the `to_cms` buffer from the state dict. Its shape is $[G,1]$ here.
+2. Load the rest into a one-gauge LLSTM of the same sizes with `load_state_dict(state, strict=False)`. The
+   one-gauge model must use the same input logic as the regional run: the lag inputs for a `lags` model, the 365-day
+   window for a `seq` model.
+3. Scale the inputs with the saved regional scaler. Do not refit a scaler on the single gauge.
+
 ---
 
 **Key references:**

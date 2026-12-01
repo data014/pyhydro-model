@@ -56,7 +56,7 @@ def treat_outliers(data, cfg):
           f"action = {cfg.outlier_action} on {', '.join(cfg.outlier_apply_to)}")
 
     # --- report (scored days only: after warm-up) ---
-    after_warmup = np.arange(data.n_days) >= cfg.seq_length
+    after_warmup = np.arange(data.n_days) >= cfg.warmup_days
     summary = []
     for name in cfg.splits:
         raw_mask = has_observation & (split_of_day == name) & after_warmup

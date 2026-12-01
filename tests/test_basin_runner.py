@@ -82,6 +82,30 @@ def test_gauge_config_has_no_validation_split():
     assert cfg.min_obs_splits == ["train"] and cfg.outlier_apply_to == ["train"]
 
 
+def test_inputs_are_target_day_rain_lags_tavg_pet():
+    import torch
+
+    from model.basin_runner_lags import LagRunConfig
+    from model.features import build_dynamic_inputs
+    from model.training import windows
+
+    assert BasinRunConfig(basin="4").gauge_config("LLSTM", "001-X", seed=1).seq_length == 365   # original runner
+    run_cfg = LagRunConfig(basin="4")
+    assert run_cfg.run_dir != BasinRunConfig(basin="4").run_dir
+    cfg = run_cfg.gauge_config("LLSTM", "001-X", seed=1)
+    assert cfg.model_name == "LLSTM-lags" and cfg.unit_level == "gauge" and not cfg.use_static_features
+    assert cfg.warmup_days == 364 and cfg.seq_length == 1
+    n_days, d = 800, 700
+    day = np.arange(n_days, dtype="float32")
+    raw = np.stack([day, 1000 + day, 2000 + day], axis=-1)[None]        # prcp, tavg, pet: value = day index
+    dynamic, names = build_dynamic_inputs(SimpleNamespace(n_units=1, n_days=n_days, dynamic_raw=raw), cfg)
+    assert len(names) == 367
+    row = windows(torch.from_numpy(dynamic), torch.tensor([d]), cfg.seq_length, cfg.include_target_day)
+    values = dict(zip(names, row[0, 0, -1].tolist()))
+    assert values["prcp(mm/day)"] == d and values["tavg(C)"] == 1000 + d and values["pet(mm/day)"] == 2000 + d
+    assert [values[f"prcp(mm/day)_lag{k}"] for k in range(1, 365)] == [d - k for k in range(1, 365)]
+
+
 def test_build_target_train_test_only():
     n_days, seq = 40, 5
     split_of_day = np.array(["train"] * 25 + ["test"] * 15)

@@ -12,7 +12,7 @@ def plot_outliers(data, outliers, cfg):
     """The record per split. Splits the treatment applies to are shown up to the threshold, with the
     days above it marked red; the other splits (e.g. test) are drawn as recorded, with no marks."""
     dates, cap = data.dates, outliers.upper_threshold
-    after_warmup = np.arange(data.n_days) >= cfg.seq_length
+    after_warmup = np.arange(data.n_days) >= cfg.warmup_days
     fig, axes = plt.subplots(3, 1, figsize=(15, 9))
     for ax, name in zip(axes, ["train", "val", "test"]):
         on_split = data.split_of_day == name

@@ -25,7 +25,7 @@ class Target:
 
 def split_counts(has_observation, data, cfg) -> dict:
     """Observed days per split of `cfg.splits` that have a full input window."""
-    has_window = np.arange(data.n_days) >= cfg.seq_length
+    has_window = np.arange(data.n_days) >= cfg.warmup_days
     return {name: int((has_observation & (data.split_of_day == name) & has_window).sum()) for name in cfg.splits}
 
 
@@ -35,7 +35,7 @@ def build_target(data, cfg) -> Target:
     if checked and min(checked) < cfg.min_obs_per_split:
         raise ValueError(f"skip gauge {data.station_code}: fewer than {cfg.min_obs_per_split} observed days "
                          f"in a split of {list(cfg.min_obs_splits)} {counts}")
-    after_warmup = np.arange(data.n_days) >= cfg.seq_length
+    after_warmup = np.arange(data.n_days) >= cfg.warmup_days
     split_masks = {name: data.raw_has_observation & (data.split_of_day == name) & after_warmup
                    for name in cfg.splits}
     print(f"observed days per split: {counts}")

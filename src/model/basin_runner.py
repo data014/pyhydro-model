@@ -5,13 +5,21 @@ Two phases, each overwriting its own outputs in `outputs/<basin_id>_<name>/model
     select   gauges with status "ok" and observed discharge on more than `availability_threshold` of the days
              of `availability_period` (gauges/streamflow.csv)            -> selected_gauges.csv
     train    for each model (LLSTM: lumped, DLSTM: discretized), each selected gauge and each seed: train for
-             exactly `epochs` epochs on the train split, no validation set, keep the final epoch
-                                                                         -> <MODEL>_results.xlsx
+             exactly `epochs` epochs on the train split, no validation set, keep the final epoch; then run the
+             test years ONCE with the final weights, for metrics only  -> <MODEL>_results.xlsx, plots/
 
-There is no validation set and the test split is never run here, so the NSE / MAE in the results are
-training-period scores of the final epoch, and HNSE is the (1-based) epoch with the highest training NSE.
-The final-epoch weights are saved per gauge and seed (models/<code>/<MODEL>_<code>_S<seed>_final.pt) so the
-test years can be predicted later for plots and evaluation.
+There is no validation set, and the test years never drive any choice (no checkpoint, no early stop): they are
+predicted once after training. Workbook <MODEL>_results.xlsx (rewritten after every gauge):
+
+    test_metrics   Gauge_ID, name, area_km2, n_test_obs, NSE / MAE / PBIAS_pct per seed (_s1 .. _sN) and for the
+                   seed ensemble, the mean of the seeds' predictions (_ens). The test record is not outlier-treated.
+    train          NSE_s*, MAE_s*: final-epoch TRAINING scores; HNSE_s*: 1-based epoch of the highest train NSE
+    summary        median / mean / quartiles / range over gauges of every test column
+    errors         gauges or seeds that failed (their cells stay NaN)
+
+plots/ (150 dpi): <MODEL>_test_nse_per_gauge, <MODEL>_train_vs_test_nse, <MODEL>_test_nse_map,
+hydrographs/<MODEL>_<code>_test (one per gauge), and test_nse_cdf (every model with a workbook in this folder).
+Per gauge and seed only models/<code>/<MODEL>_<code>_S<seed>_config.json is written: no weights, no history.
 
     python -m model.basin_runner --basin 04 --phase all
     python -m model.basin_runner --basin 04 --phase train --epochs 30 --seeds 1 2 3 4 5 --models LLSTM
@@ -29,15 +37,27 @@ import pandas as pd
 import torch
 
 from .data import load_gauge_data, read_streamflow, read_table
+from .eval_report import (
+    plot_nse_map,
+    plot_test_hydrograph,
+    plot_test_metrics_per_gauge,
+    plot_test_nse_cdf,
+    plot_train_vs_test_nse,
+    save_figure,
+    split_scores,
+    summary_table,
+    write_workbook,
+)
 from .features import make_tensors
 from .model import build_model
 from .outliers import treat_outliers
 from .settings import OUTPUTS_DIR, Config
 from .target import build_target
-from .training import DEVICE, fit_fixed_epochs
+from .training import DEVICE, fit_fixed_epochs, predict
 
 UNIT_LEVEL_OF_MODEL = {"LLSTM": "gauge", "DLSTM": "mini"}
-METRICS = ("NSE", "MAE", "HNSE")
+METRICS = ("NSE", "MAE", "HNSE")                    # train sheet: final-epoch training scores
+TEST_METRICS = ("NSE", "MAE", "PBIAS_pct")          # test_metrics sheet
 SELECTED_FILE = "selected_gauges.csv"
 
 
@@ -50,7 +70,7 @@ class BasinRunConfig:
     # --- phase 2: training (hydrological years; the first seq_length days of the record only feed windows) ---
     start_date: str = "1985-06-01"                      # first forcing day loaded
     train_period: tuple = ("1985-06-01", "1996-05-31")  # scored training days: 1986-06-01 .. 1996-05-31
-    test_period: tuple = ("1996-06-01", "2006-05-31")   # never run here; kept for later evaluation
+    test_period: tuple = ("1996-06-01", "2006-05-31")   # run once after training, for metrics only
     epochs: int = 30
     seeds: tuple = (1, 2, 3, 4, 5)                      # -> columns _s1 .. _s5, in this order
     models: tuple = ("LLSTM", "DLSTM")
@@ -180,15 +200,46 @@ def results_table(gauge_ids, scores, n_seeds) -> pd.DataFrame:
     return table
 
 
-def write_results(path, table, errors):
-    """Write the workbook to a temporary file, then move it over `path`, so a crash never leaves half a file."""
-    path = Path(path)
-    partial = path.with_name(path.stem + ".partial.xlsx")
-    with pd.ExcelWriter(partial, engine="openpyxl") as writer:
-        table.to_excel(writer, sheet_name="results", index=False)
-        if errors:
-            pd.DataFrame(errors).to_excel(writer, sheet_name="errors", index=False)
-    os.replace(partial, path)
+def days_of_test(data, cfg):
+    """Every test-split day with a full input window, observed or not (the hydrograph spans them all)."""
+    return np.flatnonzero((data.split_of_day == "test") & (np.arange(data.n_days) >= cfg.warmup_days))
+
+
+def gauge_test_scores(target, predictions) -> tuple[dict, np.ndarray | None]:
+    """Test scores of one gauge, {n_test_obs, <metric>_s<i>, <metric>_ens}, and the seed-ensemble prediction.
+
+    `predictions` maps seed position (1-based) -> [T] prediction; the ensemble is their mean (None if empty)."""
+    mask = target.split_masks["test"]
+    observed = target.observed_cms[mask]
+    row = {"n_test_obs": int(mask.sum())}
+    for i, predicted in predictions.items():
+        row.update({f"{m}_s{i}": v for m, v in split_scores(observed, predicted[mask], TEST_METRICS).items()})
+    if not predictions:
+        return row, None
+    ensemble = np.mean(list(predictions.values()), axis=0)
+    row.update({f"{m}_ens": v for m, v in split_scores(observed, ensemble[mask], TEST_METRICS).items()})
+    return row, ensemble
+
+
+def per_gauge_test_table(gauge_ids, names, areas, rows, n_seeds) -> pd.DataFrame:
+    """One row per gauge: Gauge_ID, name, area_km2, n_test_obs, then per metric _s1 .. _s<n_seeds> and _ens.
+    `rows` maps gauge id -> gauge_test_scores(...)[0]; a skipped gauge or failed seed stays NaN."""
+    suffixes = [*(f"s{i}" for i in range(1, n_seeds + 1)), "ens"]
+    scores = [f"{m}_{s}" for m in TEST_METRICS for s in suffixes]
+    table = pd.DataFrame([{"Gauge_ID": g, **rows.get(g, {})} for g in gauge_ids],
+                         columns=["Gauge_ID", "n_test_obs", *scores])
+    table[scores] = table[scores].astype(float)
+    table["n_test_obs"] = table["n_test_obs"].astype("Int64")
+    table.insert(1, "name", table["Gauge_ID"].map(names))
+    table.insert(2, "area_km2", table["Gauge_ID"].map(areas))
+    return table
+
+
+def workbook_sheets(test, train, errors) -> dict:
+    sheets = {"test_metrics": test, "train": train, "summary": summary_table(test)}
+    if errors:
+        sheets["errors"] = pd.DataFrame(errors)
+    return sheets
 
 
 def remove_stale(path):
@@ -199,44 +250,102 @@ def remove_stale(path):
         raise SystemExit(f"cannot overwrite {path}: close it (Excel?) and rerun") from error
 
 
-def train_seed(cfg, data, target, inputs, epochs):
-    """One seed of one gauge: seed, build, train; save the final weights and the history."""
+def train_seed(cfg, data, target, inputs, epochs, test_days):
+    """One seed of one gauge: seed, build, train; then predict the test days once with the final weights.
+    Writes only the run's config json (no weights, no history).
+    Returns (final-epoch train summary, [T] prediction that is NaN off the test days)."""
     seed_everything(cfg.random_seed)
     model = build_model(inputs, data, target, cfg)
     model, history = fit_fixed_epochs(model, inputs, target, cfg, epochs)
     summary = summarize_history(history)
+    predicted = predict(model, inputs, test_days)[0] if len(test_days) else np.full(data.n_days, np.nan)
+    mask = target.split_masks["test"]
+    test = split_scores(target.observed_cms[mask], predicted[mask], TEST_METRICS)
+    print("  test: " + ", ".join(f"{m} {v:.3f}" for m, v in test.items()) + f" ({int(mask.sum())} observed days)")
 
     cfg.save_dir.mkdir(parents=True, exist_ok=True)
-    stem = cfg.save_dir / cfg.file_stem
-    torch.save({k: v.detach().cpu() for k, v in model.state_dict().items()}, f"{stem}_final.pt")
-    history.to_csv(f"{stem}_history.csv", index=False)
-    write_json(f"{stem}_config.json",
+    write_json(cfg.save_dir / f"{cfg.file_stem}_config.json",
                {"model_name": cfg.model_name, "station_code": cfg.station_code, "gauge_name": data.gauge_name,
                 "seed": cfg.random_seed, "epochs": epochs, "final_epoch_train": summary,
+                "test": {**test, "n_test_obs": int(mask.sum())},
                 "n_train_days": int(target.split_masks["train"].sum()), "n_units": data.n_units,
                 "dynamic_inputs": inputs.dynamic_names, "static_inputs": data.static_names,
-                "note": "final-epoch weights; no validation set; test split never run in training",
+                "note": "final-epoch weights (not saved); no validation set; the test split is run once after "
+                        "training, for metrics only",
                 "config": vars(cfg)})
-    return summary
+    return summary, predicted
+
+
+# ----------------------------------------------------------------------------------------------------------
+# plots (run_dir/plots/)
+# ----------------------------------------------------------------------------------------------------------
+
+def model_label(run_cfg, model_name) -> str:
+    """The file prefix of a model in this run, e.g. LLSTM, or LLSTM-lags in the lags runner."""
+    return run_cfg.gauge_config(model_name, "", run_cfg.seeds[0]).model_name
+
+
+def plot_gauge(path, title, data, target, predictions, ensemble, test_days):
+    """The gauge's test hydrograph: observed, seed ensemble and the seeds' min-max band."""
+    seeds = np.stack(list(predictions.values()))[:, test_days]
+    observed = np.where(target.has_observation, target.observed_cms, np.nan)[test_days]
+    save_figure(lambda: plot_test_hydrograph(data.dates[test_days], observed, ensemble[test_days], seeds.min(0),
+                                             seeds.max(0), data.catchment_rain_mm[test_days], title), path)
+
+
+def plot_model(run_cfg, label, test, train, names):
+    """The model's summary plots."""
+    plot_dir = run_cfg.run_dir / "plots"
+    save_figure(lambda: plot_test_metrics_per_gauge(test, names, f"{label}: test NSE per gauge"),
+                plot_dir / f"{label}_test_nse_per_gauge.png")
+    save_figure(lambda: plot_train_vs_test_nse(test, train, label), plot_dir / f"{label}_train_vs_test_nse.png")
+    save_figure(lambda: plot_nse_map(run_cfg.basin_dir, test, f"{label}: test NSE per gauge watershed"),
+                plot_dir / f"{label}_test_nse_map.png")
+
+
+def plot_models_cdf(run_cfg):
+    """CDF of the ensemble test NSE of every model with a workbook in run_dir, including earlier runs'."""
+    tables = {}
+    for model_name in UNIT_LEVEL_OF_MODEL:
+        try:
+            tables[model_label(run_cfg, model_name)] = pd.read_excel(
+                run_cfg.results_path(model_name), sheet_name="test_metrics", dtype={"Gauge_ID": str})
+        except (FileNotFoundError, ValueError):            # no workbook, or one without a test_metrics sheet
+            continue
+    if tables:
+        save_figure(lambda: plot_test_nse_cdf(tables), run_cfg.run_dir / "plots" / "test_nse_cdf.png")
+
+
+def remove_stale_plots(run_cfg, label):
+    """Delete this model's plots of an earlier run, so gauges no longer selected leave no hydrograph behind."""
+    plot_dir = run_cfg.run_dir / "plots"
+    for path in [*plot_dir.glob(f"{label}_*.png"), *(plot_dir / "hydrographs").glob(f"{label}_*.png")]:
+        path.unlink(missing_ok=True)
 
 
 def train_basin(run_cfg: BasinRunConfig) -> dict:
-    """Phase 2: every model x selected gauge x seed -> run_dir/<MODEL>_results.xlsx. Returns {model: table}."""
+    """Phase 2: every model x selected gauge x seed -> run_dir/<MODEL>_results.xlsx and run_dir/plots/.
+    Returns {model: test_metrics table}."""
     selected_path = run_cfg.run_dir / SELECTED_FILE
     if not selected_path.exists():
         raise SystemExit(f"{selected_path} not found: run --phase select first")
-    gauge_ids = pd.read_csv(selected_path, dtype={"station_code": str})["station_code"].tolist()
+    selected = pd.read_csv(selected_path, dtype={"station_code": str})
+    gauge_ids = selected["station_code"].tolist()
+    names = dict(zip(selected["station_code"], selected["name"]))
+    areas = dict(zip(selected["station_code"], selected["area_km2"].round(1)))
     for model_name in run_cfg.models:                                       # no stale results survive a rerun
         remove_stale(run_cfg.results_path(model_name))
     write_json(run_cfg.run_dir / "training_config.json",
                {**asdict(run_cfg), "gauges": gauge_ids, "torch": torch.__version__, "device": str(DEVICE)})
     print(f"training {list(run_cfg.models)} on {len(gauge_ids)} gauges x seeds {list(run_cfg.seeds)}, "
-          f"{run_cfg.epochs} epochs, train {run_cfg.train_period}, no validation, test {run_cfg.test_period} "
-          f"untouched, device {DEVICE}")
+          f"{run_cfg.epochs} epochs, train {run_cfg.train_period}, no validation; test {run_cfg.test_period} "
+          f"run once after training, device {DEVICE}")
 
-    tables = {}
+    n_seeds, tables = len(run_cfg.seeds), {}
     for model_name in run_cfg.models:
-        scores, errors, done = {}, [], []
+        label = model_label(run_cfg, model_name)
+        remove_stale_plots(run_cfg, label)
+        scores, test_rows, errors, done = {}, {}, [], []
         for g, gauge_id in enumerate(gauge_ids, 1):
             start = time.time()
             print(f"\n=== {model_name} | gauge {g}/{len(gauge_ids)}: {gauge_id} ===")
@@ -250,20 +359,35 @@ def train_basin(run_cfg: BasinRunConfig) -> dict:
                 print(f"FAILED {model_name} {gauge_id}: {error!r}")
                 errors.append({"model": model_name, "Gauge_ID": gauge_id, "seed": None, "error": repr(error)})
             else:
+                test_days, predictions = days_of_test(data, base), {}
                 for i, seed in enumerate(run_cfg.seeds, 1):
                     print(f"-- seed {seed} (s{i})")
                     try:
-                        scores[(gauge_id, i)] = train_seed(replace(base, random_seed=seed), data, target,
-                                                           inputs, run_cfg.epochs)
+                        scores[(gauge_id, i)], predictions[i] = train_seed(
+                            replace(base, random_seed=seed), data, target, inputs, run_cfg.epochs, test_days)
                     except Exception as error:
                         print(f"FAILED {model_name} {gauge_id} seed {seed}: {error!r}")
                         errors.append({"model": model_name, "Gauge_ID": gauge_id, "seed": seed,
                                        "error": repr(error)})
+                test_rows[gauge_id], ensemble = gauge_test_scores(target, predictions)
+                if ensemble is not None and len(test_days):
+                    row = test_rows[gauge_id]
+                    title = (f"{label}  {gauge_id}  {names.get(gauge_id, '')}  ·  "
+                             f"{areas.get(gauge_id, np.nan):,.0f} km²  ·  TEST  NSE {row['NSE_ens']:.2f}  "
+                             f"MAE {row['MAE_ens']:.1f} m³/s  PBIAS {row['PBIAS_pct_ens']:+.1f}%")
+                    plot_gauge(run_cfg.run_dir / "plots" / "hydrographs" / f"{label}_{gauge_id}_test.png", title,
+                               data, target, predictions, ensemble, test_days)
             done.append(gauge_id)
-            tables[model_name] = results_table(done, scores, len(run_cfg.seeds))
-            write_results(run_cfg.results_path(model_name), tables[model_name], errors)   # after every gauge
+            tables[model_name] = per_gauge_test_table(done, names, areas, test_rows, n_seeds)
+            train = results_table(done, scores, n_seeds)
+            write_workbook(run_cfg.results_path(model_name), workbook_sheets(tables[model_name], train, errors))
             print(f"{model_name} {gauge_id} done in {time.time() - start:.0f}s")
-        print(f"\nwrote {run_cfg.results_path(model_name)} ({len(done)} gauges, {len(errors)} errors)")
+        if done:
+            plot_model(run_cfg, label, tables[model_name], train, names)
+            print(f"\nwrote {run_cfg.results_path(model_name)} ({len(done)} gauges, {len(errors)} errors); "
+                  f"TEST ensemble NSE median over gauges {tables[model_name]['NSE_ens'].median():.3f}")
+    plot_models_cdf(run_cfg)
+    print(f"plots -> {run_cfg.run_dir / 'plots'}")
     return tables
 
 
@@ -299,6 +423,8 @@ def parse_args(argv=None) -> tuple[str, BasinRunConfig]:
 
 
 def main(argv=None):
+    import matplotlib
+    matplotlib.use("Agg")
     phase, run_cfg = parse_args(argv)
     if phase in ("select", "all"):
         select_gauges(run_cfg)

@@ -1,14 +1,15 @@
 """The basin runner with lagged-rain inputs, kept apart from `basin_runner` so the two can be compared.
 
-Same selection, splits, training and Excel columns as `basin_runner`; only the inputs differ. Each target day d
-is ONE step (not a 365-day sequence):
+Same selection, splits, training, test evaluation, workbook sheets and plots as `basin_runner`; only the inputs
+differ. Each target day d is ONE step (not a 365-day sequence):
 
     P(d), P(d-1) .. P(d-364), tavg(d), pet(d)        367 features
 
 Outputs never overwrite `basin_runner`'s:
 
-    outputs/<basin_id>_<name>/models/basin_run_lags/<MODEL>_lags_results.xlsx
-    outputs/<basin_id>_<name>/models/<station_code>/<MODEL>-lags_<code>_S<seed>_*
+    outputs/<basin_id>_<name>/models/basin_run_lags/<MODEL>_lags_results.xlsx      test_metrics / train / summary
+    outputs/<basin_id>_<name>/models/basin_run_lags/plots/<MODEL>-lags_*.png, hydrographs/, test_nse_cdf.png
+    outputs/<basin_id>_<name>/models/<station_code>/<MODEL>-lags_<code>_S<seed>_config.json
 
     python -m model.basin_runner_lags --basin 04 --phase all --models LLSTM
 

@@ -10,11 +10,16 @@ pytest.importorskip("torch")
 
 from model.basin_runner import (  # noqa: E402
     SELECTED_FILE,
+    TEST_METRICS,
     BasinRunConfig,
+    gauge_test_scores,
+    per_gauge_test_table,
     results_table,
     select_gauges,
     summarize_history,
 )
+from model.eval_report import split_scores  # noqa: E402
+from model.metrics import score  # noqa: E402
 from model.settings import Config  # noqa: E402
 from model.target import build_target  # noqa: E402
 
@@ -74,6 +79,39 @@ def test_results_table_columns_and_missing_runs():
     assert table["Gauge_ID"].tolist() == ["A", "B"]
     assert table.loc[0, "NSE_s2"] == 0.7 and table.loc[0, "HNSE_s1"] == 30
     assert pd.isna(table.loc[0, "NSE_s3"]) and table.loc[1, ["NSE_s1", "MAE_s1", "HNSE_s1"]].isna().all()
+
+
+def test_split_scores_requested_metrics_or_nan():
+    observed, simulated = np.array([1.0, 3.0, 2.0, 6.0]), np.array([1.5, 2.5, 2.0, 5.0])
+    scores = split_scores(observed, simulated, TEST_METRICS)
+    assert list(scores) == ["NSE", "MAE", "PBIAS_pct"]                       # no KGE
+    full = score(observed, simulated)
+    assert all(scores[m] == pytest.approx(full[m]) for m in TEST_METRICS)
+    assert all(np.isnan(v) for v in split_scores(observed[:1], simulated[:1], TEST_METRICS).values())
+    assert all(np.isnan(v) for v in split_scores(np.full(4, 2.0), simulated, TEST_METRICS).values())
+
+
+def test_gauge_test_scores_per_seed_and_ensemble():
+    observed = np.array([1.0, 2.0, 3.0, 4.0, 9.0])
+    test = np.array([False, True, True, True, True])                        # day 0 is a training day
+    target = SimpleNamespace(observed_cms=observed, split_masks={"test": test})
+    predictions = {1: observed - 1, 2: observed + 1}                         # ensemble == observed
+    row, ensemble = gauge_test_scores(target, predictions)
+    assert row["n_test_obs"] == 4 and np.allclose(ensemble, observed)
+    assert row["NSE_ens"] == pytest.approx(1.0) and row["MAE_ens"] == pytest.approx(0.0)
+    assert row["MAE_s1"] == pytest.approx(1.0) and row["PBIAS_pct_s2"] > 0
+    assert not any(k.startswith("KGE") for k in row)
+    assert gauge_test_scores(target, {}) == ({"n_test_obs": 4}, None)
+
+
+def test_per_gauge_test_table_columns_and_missing_runs():
+    rows = {"A": {"n_test_obs": 10, "NSE_s1": 0.6, "MAE_s1": 3.0, "PBIAS_pct_s1": -5.0,
+                  "NSE_ens": 0.7, "MAE_ens": 2.5, "PBIAS_pct_ens": -4.0}}
+    table = per_gauge_test_table(["A", "B"], {"A": "a", "B": "b"}, {"A": 120.0}, rows, n_seeds=2)
+    assert table.columns.tolist() == (["Gauge_ID", "name", "area_km2", "n_test_obs"]
+                                      + [f"{m}_{s}" for m in TEST_METRICS for s in ("s1", "s2", "ens")])
+    assert table.loc[0, ["name", "area_km2", "n_test_obs", "NSE_ens"]].tolist() == ["a", 120.0, 10, 0.7]
+    assert pd.isna(table.loc[0, "NSE_s2"]) and table.loc[1, "n_test_obs":].isna().all()   # failed seed, skipped gauge
 
 
 def test_gauge_config_has_no_validation_split():

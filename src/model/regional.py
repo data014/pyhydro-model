@@ -48,8 +48,6 @@ Stage 2: `_final.pt` loads into a single-gauge LLSTM with `load_state_dict(state
     python -m model.regional --basin 06 --phase all --inputs seq --epochs 2 --seeds 1      # smoke test
 """
 import argparse
-import os
-import re
 import time
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
@@ -70,8 +68,16 @@ from .basin_runner import (
 )
 from .basin_runner_lags import LagRunConfig
 from .data import load_gauge_data
+from .eval_report import (
+    PLOT_DPI,
+    plot_nse_map,
+    plot_test_metrics_per_gauge,
+    seed_columns,
+    split_scores,
+    summary_table,
+    write_workbook,
+)
 from .features import make_tensors
-from .metrics import score
 from .model import DiscretizedLSTM
 from .outliers import treat_outliers
 from .settings import Config
@@ -84,7 +90,6 @@ MODEL_NAME = INPUT_VARIANTS["lags"][0]
 LOSS_NAMES = ("nse_star", "mae")
 METRICS = ("NSE", "KGE", "MAE", "RMSE", "PBIAS_pct")      # metrics.score, test period
 NSE_STAR_EPS = 0.1                  # mm/day, Kratzert et al. (2019)
-PLOT_DPI = 150
 
 
 @dataclass
@@ -258,14 +263,8 @@ def pair_windows(dynamic, static, gauges, days, seq_length, include_target_day):
 def gauge_metrics(predicted, target, split) -> pd.DataFrame:
     """One row per gauge: n_obs and NSE, KGE, MAE, RMSE, PBIAS_pct on its observed days of `split`.
     All NaN where a gauge has fewer than 2 observed days or a constant record there."""
-    rows = []
-    for g, mask in enumerate(target.split_masks[split]):
-        observed, simulated = target.observed_cms[g, mask], predicted[g, mask]
-        if mask.sum() >= 2 and observed.std() > 0:
-            row = {k: float(v) for k, v in score(observed, simulated).items()}
-        else:
-            row = dict.fromkeys(METRICS, np.nan)
-        rows.append({"n_obs": int(mask.sum()), **row})
+    rows = [{"n_obs": int(mask.sum()), **split_scores(target.observed_cms[g, mask], predicted[g, mask], METRICS)}
+            for g, mask in enumerate(target.split_masks[split])]
     return pd.DataFrame(rows, columns=["n_obs", *METRICS])
 
 
@@ -319,9 +318,6 @@ def fit_region(model, inputs, target, cfg, epochs, weights, loss_name):
 # run
 # ----------------------------------------------------------------------------------------------------------
 
-METRIC_COLUMN = re.compile(r"_(s\d+|ens)$")
-
-
 def results_table(gauge_ids, names, areas, n_obs, per_seed, n_seeds, ensemble=None) -> pd.DataFrame:
     """One row per selected gauge: Gauge_ID, name, area_km2, n_test_obs, then for each metric <metric>_s1 ..
     <metric>_s<n_seeds> and <metric>_ens. `per_seed` maps seed position (1-based) -> gauge_metrics indexed by
@@ -337,27 +333,6 @@ def results_table(gauge_ids, names, areas, n_obs, per_seed, n_seeds, ensemble=No
         if ensemble is not None:
             table[f"{metric}_ens"] = table["Gauge_ID"].map(ensemble[metric])
     return table
-
-
-def summary_table(table) -> pd.DataFrame:
-    """Median, mean, quartiles and range over gauges of every <metric>_s<i> / <metric>_ens column."""
-    rows = []
-    for column in [c for c in table.columns if METRIC_COLUMN.search(c)]:
-        values = table[column].dropna()
-        rows.append({"column": column, "n_gauges": len(values), "median": values.median(), "mean": values.mean(),
-                     "q25": values.quantile(0.25), "q75": values.quantile(0.75),
-                     "min": values.min(), "max": values.max()})
-    return pd.DataFrame(rows).round(3)
-
-
-def write_workbook(path, sheets):
-    """Write {sheet: DataFrame} to a temporary file, then move it over `path` (a crash never leaves half a file)."""
-    path = Path(path)
-    partial = path.with_name(path.stem + ".partial.xlsx")
-    with pd.ExcelWriter(partial, engine="openpyxl") as writer:
-        for name, frame in sheets.items():
-            frame.to_excel(writer, sheet_name=name, index=False)
-    os.replace(partial, path)
 
 
 def train_region(run_cfg: RegionRunConfig) -> pd.DataFrame:
@@ -503,38 +478,6 @@ def plot_training_curves(histories):
     return fig
 
 
-def seed_columns(table, metric):
-    return [c for c in table.columns if re.fullmatch(rf"{metric}_s\d+", c)]
-
-
-def plot_test_metrics_per_gauge(table, names):
-    """Per gauge, sorted by ensemble test NSE: (a) NSE bars with per-seed dots and ensemble KGE, (b) PBIAS."""
-    import matplotlib.pyplot as plt
-    rows = table.dropna(subset=["NSE_ens"]).sort_values("NSE_ens")
-    y = np.arange(len(rows))
-    fig, (ax, ax_bias) = plt.subplots(1, 2, figsize=(12, 0.32 * len(rows) + 1.8), sharey=True,
-                                      gridspec_kw={"width_ratios": [2, 1]})
-    ax.barh(y, rows["NSE_ens"].clip(lower=-1), color=np.where(rows["NSE_ens"] >= 0.5, "#3977A8", "#C8553D"),
-            alpha=0.8, label="NSE, seed ensemble")
-    for column in seed_columns(rows, "NSE"):
-        ax.scatter(rows[column].clip(lower=-1), y, s=10, color="black", zorder=3)
-    ax.scatter([], [], s=10, color="black", label="NSE, single seeds")
-    ax.scatter(rows["KGE_ens"].clip(lower=-1), y, s=22, marker="D", facecolor="none", edgecolor="#E59A42",
-               zorder=4, label="KGE, seed ensemble")
-    ax.set_yticks(y, [f"{c}  {names.get(c, '')}"[:40] for c in rows["Gauge_ID"]], fontsize=7)
-    ax.axvline(0.5, color="grey", ls="--", lw=0.8)
-    ax.set(xlabel="test NSE / KGE (clipped at -1)", title="Test NSE and KGE per gauge")
-    ax.legend(loc="lower right", frameon=False, fontsize=7)
-    bias = rows["PBIAS_pct_ens"]
-    ax_bias.barh(y, bias, color=np.where(bias < 0, "#C8553D", "#3977A8"), alpha=0.8)
-    ax_bias.axvline(0, color="black", lw=0.8)
-    ax_bias.set(xlabel="test PBIAS (%)  (< 0: volume under-predicted)", title="Test volume bias (ensemble)")
-    for a in (ax, ax_bias):
-        a.spines[["top", "right"]].set_visible(False)
-    fig.tight_layout()
-    return fig
-
-
 def plot_test_cdf(table, inputs, other=None):
     """CDF over gauges of test NSE and KGE (seed ensemble), and of the mean single-seed test NSE; with `other`,
     also the other input variant's ensemble test NSE."""
@@ -603,32 +546,6 @@ def plot_nse_vs_area(table):
     return fig
 
 
-def plot_nse_map(basin_dir, table):
-    """Gauge watersheds coloured by ensemble test NSE; the largest drawn first so nested ones stay visible."""
-    import geopandas as gpd
-    import matplotlib.pyplot as plt
-    gpkg = Path(basin_dir) / "basin.gpkg"
-    nse_of = table.set_index("Gauge_ID")["NSE_ens"]
-    sheds = gpd.read_file(gpkg, layer="gauge_watersheds").to_crs("EPSG:4326")
-    sheds = sheds[sheds["station_code"].isin(nse_of.dropna().index)].copy()
-    sheds["NSE"] = sheds["station_code"].map(nse_of).clip(lower=0)
-    sheds = sheds.assign(_area=sheds.to_crs(sheds.estimate_utm_crs()).area).sort_values("_area", ascending=False)
-    points = gpd.read_file(gpkg, layer="gauges").to_crs("EPSG:4326")
-    points = points[points["station_code"].isin(sheds["station_code"])]
-
-    fig, ax = plt.subplots(figsize=(9, 8))
-    sheds.plot(ax=ax, column="NSE", cmap="RdYlGn", vmin=0, vmax=1, edgecolor="black", linewidth=0.5, alpha=0.85,
-               legend=True, legend_kwds={"label": "test NSE (seed ensemble, clipped at 0)", "shrink": 0.6})
-    ax.scatter(points.geometry.x, points.geometry.y, marker="^", s=30, color="black", zorder=4)
-    for _, p in points.iterrows():
-        ax.annotate(p["station_code"], (p.geometry.x, p.geometry.y), fontsize=6, xytext=(3, 3),
-                    textcoords="offset points", zorder=5)
-    ax.set_aspect(1 / np.cos(np.radians(sheds.total_bounds[[1, 3]].mean())))
-    ax.set(xlabel="longitude (°E)", ylabel="latitude (°N)", title="Regional LLSTM: test NSE per gauge watershed")
-    fig.tight_layout()
-    return fig
-
-
 def plot_gauge_hydrograph(data, g, ensemble, days, row):
     """Observed vs ensemble-predicted discharge of gauge g over the test days; rain inverted on top."""
     import matplotlib.pyplot as plt
@@ -688,7 +605,8 @@ def write_plots(run_cfg, data, table, histories, ensemble, ens_nse, days, other=
                    table, dict(zip(data.unit_ids, data.gauge_names))),
                "test_cdf": lambda: plot_test_cdf(table, run_cfg.inputs, other),
                "test_nse_vs_area": lambda: plot_nse_vs_area(table),
-               "test_nse_map": lambda: plot_nse_map(data.basin_dir, table),
+               "test_nse_map": lambda: plot_nse_map(data.basin_dir, table,
+                                                 "Regional LLSTM: test NSE per gauge watershed"),
                "test_hydrographs_overview": lambda: plot_hydrograph_overview(data, ensemble, days, ens_nse,
                                                                              first_test_year)}
     figures.update({f"hydrographs/{code}_test": (lambda g=g, code=code: plot_gauge_hydrograph(

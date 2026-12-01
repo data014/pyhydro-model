@@ -250,32 +250,43 @@ venv_pyhydro\Scripts\python -m model.basin_runner --basin 04 --phase train --mod
 | phase | what it does | writes |
 |---|---|---|
 | `select` | keeps gauges with status `ok` and observed discharge on **more than** `--threshold` (0.8) of the days in `--availability-start` – `--availability-end` (1985-01-01 – 2005-12-31) | `selected_gauges.csv`, `selection_config.json` |
-| `train` | trains each model (`--models`, default LLSTM and DLSTM), selected gauge and seed (`--seeds`, default 1–5) for exactly `--epochs` (30) epochs | `<MODEL>_results.xlsx`, `training_config.json`; per run `models/<code>/<MODEL>_<code>_S<seed>_{final.pt,history.csv,config.json}` |
+| `train` | trains each model (`--models`, default LLSTM and DLSTM), selected gauge and seed (`--seeds`, default 1–5) for exactly `--epochs` (30) epochs, then runs the test years once with the final weights | `<MODEL>_results.xlsx`, `plots/`, `training_config.json`; per run `models/<code>/<MODEL>_<code>_S<seed>_config.json` (no weights, no history) |
 
 - **Splits.** The splits are train 1985-06-01 – 1996-05-31 and test 1996-06-01 – 2006-05-31. There is **no
   validation split**. The first training year only feeds the 365-day input windows, so the scored training days are
-  1986-06-01 – 1996-05-31. The outlier threshold comes from the training days only. The minimum record
-  (`min_obs_per_split`) is checked on train only.
+  1986-06-01 – 1996-05-31. The outlier threshold comes from the training days only, and the test record is not
+  outlier-treated. The minimum record (`min_obs_per_split`) is checked on train only.
 - **Training** (`training.fit_fixed_epochs`). The runner uses the same minibatch loop as `fit`, at a constant
   learning rate, with no early stop and no checkpoint selection. It keeps the **final epoch**. After each epoch the
-  model predicts the training days only. The test years are never run.
-- **`<MODEL>_results.xlsx`**, sheet `results`, one row per gauge, with columns `Gauge_ID`, `NSE_s1..s5`,
-  `MAE_s1..s5` and `HNSE_s1..s5`. `s1..s5` follow the order of `--seeds`. NSE and MAE are **training-period**
-  scores of the final epoch. HNSE is the epoch (1-based) with the highest training NSE. A gauge or seed that fails
-  keeps NaN values and is listed in an `errors` sheet. The file is rewritten after every gauge.
+  model predicts the training days only.
+- **Test evaluation.** After training, each seed's final model predicts the test years **once**, for metrics only.
+  The test never drives any choice. The seed ensemble is the mean of the seeds' predictions.
+- **`<MODEL>_results.xlsx`**, rewritten after every gauge. `s1..s5` follow the order of `--seeds`.
+  - `test_metrics`: `Gauge_ID`, `name`, `area_km2`, `n_test_obs`, then test `NSE`, `MAE` (m³/s) and `PBIAS_pct`
+    per seed (`_s1..s5`) and for the seed ensemble (`_ens`).
+  - `train`: `NSE_s*` and `MAE_s*` are the final epoch's **training-period** scores. `HNSE_s*` is the epoch
+    (1-based) with the highest training NSE.
+  - `summary`: median, mean, quartiles and range over gauges of every test column.
+  - `errors`: gauges or seeds that failed. Their cells stay NaN.
+- **`plots/`** (150 dpi):
+  - `<MODEL>_test_nse_per_gauge.png`: ensemble test NSE per gauge (sorted), with single-seed dots and a PBIAS panel.
+  - `<MODEL>_train_vs_test_nse.png`: mean train NSE against ensemble test NSE per gauge, with a 1:1 line.
+  - `<MODEL>_test_nse_map.png`: gauge watersheds coloured by ensemble test NSE.
+  - `hydrographs/<MODEL>_<code>_test.png`: observed against the seed ensemble over the test years, with the seeds'
+    min–max band and catchment rain.
+  - `test_nse_cdf.png`: CDF of ensemble test NSE for every model with a workbook in the folder.
 - **Reproducibility.** Each seed seeds Python, numpy and torch, and turns on deterministic torch kernels. Two runs
   with the same arguments give identical results.
-- **Test evaluation later.** `_final.pt` holds the final-epoch weights. Rebuild the inputs with the saved
-  `_config.json` (`load_gauge_data` → `treat_outliers` → `build_target` → `make_tensors`), then use `build_model`,
-  `model.load_state_dict(torch.load(...))` and `predict`.
+- Weights and per-epoch histories are not saved. `_final.pt` and `_history.csv` files from earlier runs are left in
+  `models/<code>/` and are not deleted.
 
 ### Lagged-rain variant (`basin_runner_lags`)
 
 `python -m model.basin_runner_lags --basin 04 --phase all --models LLSTM` takes the same options and does the same
-selection, splits and training. Only the inputs differ. Each target day *d* is one step, not a 365-day sequence:
+selection, splits, training, test evaluation and plots. Only the inputs differ. Each target day *d* is one step, not a 365-day sequence:
 `P(d)`, `P(d−1)` … `P(d−364)` (`--precip-lags`), `tavg(d)` and `pet(d)`, which makes 367 features. It includes
 same-day forcing, which the sequence runner does not. The first scored training day is 1986-05-31. It writes to
-`models/basin_run_lags/<MODEL>_lags_results.xlsx` and `models/<code>/<MODEL>-lags_*`, so it never overwrites the
+`models/basin_run_lags/` (`<MODEL>_lags_results.xlsx`, `plots/<MODEL>-lags_*`) and `models/<code>/<MODEL>-lags_*`, so it never overwrites the
 sequence runner's files.
 
 ### Regional pretraining (`regional`): stage 1 of the regional LSTM

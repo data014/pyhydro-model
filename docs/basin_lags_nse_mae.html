@@ -1,0 +1,517 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Krishna Lag-LSTM Skill</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f7f6f2;
+    --surface: #ffffff;
+    --ink: #1d1f23;
+    --muted: #5f6570;
+    --line: #e3e1da;
+    --grid: #ecebe6;
+    --axis: #b9b7b0;
+    --chip: #eef1f4;
+    --llstm: #257de0;
+    --dlstm: #f47230;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --bg: #15171a;
+      --surface: #1d2024;
+      --ink: #e9e7e2;
+      --muted: #9aa0a8;
+      --line: #2e3238;
+      --grid: #282b30;
+      --axis: #4a4f57;
+      --chip: #272b31;
+      --llstm: #338ced;
+      --dlstm: #e76624;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #15171a;
+    --surface: #1d2024;
+    --ink: #e9e7e2;
+    --muted: #9aa0a8;
+    --line: #2e3238;
+    --grid: #282b30;
+    --axis: #4a4f57;
+    --chip: #272b31;
+    --llstm: #338ced;
+    --dlstm: #e76624;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 920px; margin: 0 auto; padding: 40px 16px 64px; }
+  h1 { font-size: 1.9rem; line-height: 1.2; margin: 0 0 8px; letter-spacing: -0.01em; }
+  h2 { font-size: 1.15rem; margin: 0 0 4px; }
+  p { margin: 0 0 12px; }
+  .lede { color: var(--muted); max-width: 66ch; }
+  .note { color: var(--muted); font-size: 0.88rem; }
+  code { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 0.88em;
+         background: var(--chip); padding: 1px 5px; border-radius: 4px; }
+
+  .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 24px 0; }
+  .tile { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .tile .label { color: var(--muted); font-size: 0.82rem; line-height: 1.3; }
+  .tile .pair { display: flex; gap: 14px; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .tile .pair div { font-size: 1.35rem; font-weight: 650; }
+  .tile .pair small { display: block; font-size: 0.72rem; font-weight: 500; color: var(--muted); }
+  .tile .big { font-size: 1.6rem; font-weight: 650; font-variant-numeric: tabular-nums; margin-top: 4px; }
+  @media (max-width: 720px) { .tiles { grid-template-columns: repeat(2, 1fr); } }
+
+  .findings { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px 20px; }
+  .findings ul { margin: 0; padding-left: 20px; }
+  .findings li { margin: 4px 0; }
+
+  .toolbar { position: sticky; top: 0; z-index: 5; background: var(--bg); padding: 12px 0;
+             display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 28px; }
+  .seg { display: inline-flex; background: var(--chip); border-radius: 999px; padding: 3px; }
+  .seg button { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 0.9rem;
+                padding: 5px 16px; border-radius: 999px; cursor: pointer; }
+  .seg button[aria-pressed="true"] { background: var(--surface); color: var(--ink); font-weight: 600;
+                                     box-shadow: 0 1px 2px rgba(0,0,0,.12); }
+  .toolbar .hint { color: var(--muted); font-size: 0.85rem; }
+
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+          padding: 18px 18px 10px; margin: 16px 0 0; }
+  .card .sub { color: var(--muted); font-size: 0.88rem; margin-bottom: 8px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 0.85rem; color: var(--ink); margin: 4px 0 6px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend svg { overflow: visible; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .grid2 .card { margin-top: 16px; }
+  @media (max-width: 760px) { .grid2 { grid-template-columns: 1fr; } }
+
+  svg.chart { width: 100%; height: auto; display: block; touch-action: pan-y; }
+  svg.chart text { fill: var(--muted); font-size: 11px; font-family: inherit; }
+  svg.chart text.axlab { fill: var(--ink); font-size: 12px; }
+  svg.chart text.region { font-size: 11px; font-style: italic; }
+  .gridline { stroke: var(--grid); stroke-width: 1; }
+  .axisline { stroke: var(--axis); stroke-width: 1; }
+  .oneone { stroke: var(--axis); stroke-width: 1.25; stroke-dasharray: 4 4; }
+  .ring { fill: none; stroke: var(--ink); stroke-width: 2; pointer-events: none; }
+  .xhair { stroke: var(--axis); stroke-width: 1; pointer-events: none; }
+
+  .tip { position: fixed; z-index: 20; pointer-events: none; background: var(--surface); color: var(--ink);
+         border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 0.82rem; line-height: 1.45;
+         box-shadow: 0 4px 16px rgba(0,0,0,.14); max-width: 260px; opacity: 0; transition: opacity .08s; }
+  .tip b { font-weight: 650; }
+  .tip .row { display: flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+  .tip .sw { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+  .tip .muted { color: var(--muted); }
+
+  details { margin-top: 28px; }
+  summary { cursor: pointer; font-weight: 600; }
+  .tablewrap { overflow-x: auto; margin-top: 10px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.85rem; font-variant-numeric: tabular-nums; }
+  th, td { padding: 6px 10px; text-align: right; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+  th { color: var(--muted); font-weight: 600; cursor: pointer; user-select: none; }
+  tr:last-child td { border-bottom: 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Krishna lag-LSTM: train vs test skill</h1>
+  <p class="lede">LLSTM and DLSTM with 364 days of precipitation lags, scored at 30 gauges in basin 04.
+    Training ran 1985-06-01 to 1996-05-31 and testing 1996-06-01 to 2006-05-31, with 5 seeds per model.</p>
+  <p class="note"><b>Test</b> is the 5-seed ensemble (<code>NSE_ens</code>, <code>MAE_ens</code>).
+    <b>Train</b> is the mean of the 5 seeds' final-epoch scores, because the <code>train</code> sheet has no ensemble column.
+    Ensembles usually score a little higher than single seeds, so the train-to-test drop shown here is, if anything, slightly understated.
+    MAE is in m³/s.</p>
+
+  <div class="tiles" id="tiles"></div>
+
+  <div class="findings">
+    <ul id="findings"></ul>
+  </div>
+
+  <div class="toolbar">
+    <div class="seg" role="group" aria-label="Metric">
+      <button type="button" data-metric="NSE" aria-pressed="true">NSE</button>
+      <button type="button" data-metric="MAE" aria-pressed="false">MAE</button>
+    </div>
+    <span class="hint" id="hint"></span>
+  </div>
+
+  <div class="grid2">
+    <div class="card">
+      <h2>Train vs test</h2>
+      <div class="sub" id="sub-tt"></div>
+      <div class="legend" data-legend="models"></div>
+      <svg class="chart" id="c-tt"></svg>
+    </div>
+    <div class="card">
+      <h2>DLSTM vs LLSTM, test</h2>
+      <div class="sub" id="sub-hh"></div>
+      <div class="legend" data-legend="winner"></div>
+      <svg class="chart" id="c-hh"></svg>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Distribution across gauges</h2>
+    <div class="sub" id="sub-cdf"></div>
+    <div class="legend" data-legend="lines"></div>
+    <svg class="chart" id="c-cdf"></svg>
+  </div>
+
+  <div class="card">
+    <h2>Per gauge, ordered by catchment area</h2>
+    <div class="sub" id="sub-pg"></div>
+    <div class="legend" data-legend="lines"></div>
+    <svg class="chart" id="c-pg"></svg>
+  </div>
+
+  <div class="card">
+    <h2>Gain from DLSTM over LLSTM, test</h2>
+    <div class="sub" id="sub-diff"></div>
+    <div class="legend" data-legend="winner"></div>
+    <svg class="chart" id="c-diff"></svg>
+  </div>
+
+  <details>
+    <summary>Table of all gauges</summary>
+    <div class="tablewrap"><table id="tbl"></table></div>
+  </details>
+</main>
+<div class="tip" id="tip"></div>
+
+<script>
+const DATA = {"LLSTM": [{"Gauge_ID": "001-CDBNG", "name": "Shimoga", "area_km2": 2695.9, "n_test_obs": 3620, "NSE_ens": 0.7525, "MAE_ens": 51.6476, "PBIAS_pct_ens": -15.4471, "NSE_tr": 0.9276, "MAE_tr": 31.9914}, {"Gauge_ID": "002-CDBNG", "name": "Honnali", "area_km2": 7395.3, "n_test_obs": 3651, "NSE_ens": 0.7855, "MAE_ens": 66.6971, "PBIAS_pct_ens": -10.9808, "NSE_tr": 0.9137, "MAE_tr": 41.9572}, {"Gauge_ID": "002-UKDPUNE", "name": "Warunji", "area_km2": 1914.5, "n_test_obs": 3652, "NSE_ens": 0.5605, "MAE_ens": 50.2882, "PBIAS_pct_ens": -18.4296, "NSE_tr": 0.9122, "MAE_tr": 28.9623}, {"Gauge_ID": "003-CDBNG", "name": "Haralahalli", "area_km2": 14549.8, "n_test_obs": 3652, "NSE_ens": 0.7889, "MAE_ens": 76.7188, "PBIAS_pct_ens": -3.3265, "NSE_tr": 0.9029, "MAE_tr": 48.9542}, {"Gauge_ID": "003-LKDHYD", "name": "Huvinhedigi", "area_km2": 54248.6, "n_test_obs": 3652, "NSE_ens": 0.5817, "MAE_ens": 293.2404, "PBIAS_pct_ens": -0.0946, "NSE_tr": 0.8902, "MAE_tr": 153.2694}, {"Gauge_ID": "003-UKDPUNE", "name": "Samdoli (seasonal)", "area_km2": 2034.6, "n_test_obs": 3648, "NSE_ens": 0.6695, "MAE_ens": 38.289, "PBIAS_pct_ens": -16.1134, "NSE_tr": 0.9106, "MAE_tr": 24.1426}, {"Gauge_ID": "004-CDBNG", "name": "Marol", "area_km2": 5142.4, "n_test_obs": 3403, "NSE_ens": 0.8565, "MAE_ens": 21.8166, "PBIAS_pct_ens": 2.176, "NSE_tr": 0.9247, "MAE_tr": 19.8655}, {"Gauge_ID": "004-UKDPUNE", "name": "Arjunwad (seasonal)", "area_km2": 12640.0, "n_test_obs": 3652, "NSE_ens": 0.6712, "MAE_ens": 109.3116, "PBIAS_pct_ens": -16.4128, "NSE_tr": 0.9139, "MAE_tr": 60.0352}, {"Gauge_ID": "005-UKDPUNE", "name": "Kurundwad", "area_km2": 15332.5, "n_test_obs": 3621, "NSE_ens": 0.7268, "MAE_ens": 139.5533, "PBIAS_pct_ens": -16.7513, "NSE_tr": 0.9247, "MAE_tr": 81.8909}, {"Gauge_ID": "005-cdbng", "name": "Byaladahalli", "area_km2": 2448.1, "n_test_obs": 3465, "NSE_ens": 0.2624, "MAE_ens": 8.3822, "PBIAS_pct_ens": -3.4173, "NSE_tr": 0.7391, "MAE_tr": 4.4799}, {"Gauge_ID": "006-UKDPUNE", "name": "Terwad (seasonal)", "area_km2": 2463.2, "n_test_obs": 3650, "NSE_ens": 0.6404, "MAE_ens": 54.3861, "PBIAS_pct_ens": -16.741, "NSE_tr": 0.9318, "MAE_tr": 30.2918}, {"Gauge_ID": "008-LKDHYD", "name": "Yadgir", "area_km2": 69441.7, "n_test_obs": 3630, "NSE_ens": 0.3681, "MAE_ens": 172.4084, "PBIAS_pct_ens": 4.3437, "NSE_tr": 0.8469, "MAE_tr": 73.9492}, {"Gauge_ID": "008-ukdpune", "name": "Gokak", "area_km2": 2838.2, "n_test_obs": 3652, "NSE_ens": 0.314, "MAE_ens": 31.5729, "PBIAS_pct_ens": -37.0589, "NSE_tr": 0.7703, "MAE_tr": 17.696}, {"Gauge_ID": "009-ukdpune", "name": "Cholachagudda", "area_km2": 9905.0, "n_test_obs": 3652, "NSE_ens": 0.2906, "MAE_ens": 19.4618, "PBIAS_pct_ens": -37.8237, "NSE_tr": 0.6156, "MAE_tr": 11.7413}, {"Gauge_ID": "010-ukdpune", "name": "Narsingpur", "area_km2": 22137.6, "n_test_obs": 3648, "NSE_ens": 0.2881, "MAE_ens": 111.4676, "PBIAS_pct_ens": 12.3681, "NSE_tr": 0.7924, "MAE_tr": 58.4205}, {"Gauge_ID": "011-LKdhyd", "name": "Oollenur", "area_km2": 32796.2, "n_test_obs": 2479, "NSE_ens": 0.2374, "MAE_ens": 82.3894, "PBIAS_pct_ens": -27.8869, "NSE_tr": 0.6782, "MAE_tr": 56.202}, {"Gauge_ID": "011-ukdpune", "name": "Takli", "area_km2": 33297.4, "n_test_obs": 3652, "NSE_ens": 0.3029, "MAE_ens": 111.1673, "PBIAS_pct_ens": 11.3023, "NSE_tr": 0.8026, "MAE_tr": 60.3043}, {"Gauge_ID": "012-LKDHYD", "name": "T. ramapuram", "area_km2": 23354.6, "n_test_obs": 3652, "NSE_ens": 0.3266, "MAE_ens": 17.2885, "PBIAS_pct_ens": -36.2467, "NSE_tr": 0.7565, "MAE_tr": 6.1136}, {"Gauge_ID": "013-lkdhyd", "name": "Mantralayam", "area_km2": 64492.6, "n_test_obs": 3590, "NSE_ens": 0.2661, "MAE_ens": 120.5389, "PBIAS_pct_ens": -24.8499, "NSE_tr": 0.6379, "MAE_tr": 74.8728}, {"Gauge_ID": "014-lkdhyd", "name": "Bawapuram", "area_km2": 66668.0, "n_test_obs": 3466, "NSE_ens": 0.2719, "MAE_ens": 106.3145, "PBIAS_pct_ens": -36.6967, "NSE_tr": 0.6181, "MAE_tr": 66.1828}, {"Gauge_ID": "016-ukdpune", "name": "Dhond", "area_km2": 11269.2, "n_test_obs": 3652, "NSE_ens": 0.5089, "MAE_ens": 81.2569, "PBIAS_pct_ens": 27.9182, "NSE_tr": 0.8659, "MAE_tr": 39.8325}, {"Gauge_ID": "018-ukdpune", "name": "Kokangaon", "area_km2": 1469.2, "n_test_obs": 3649, "NSE_ens": 0.3281, "MAE_ens": 1.7903, "PBIAS_pct_ens": -46.4132, "NSE_tr": 0.6269, "MAE_tr": 0.9488}, {"Gauge_ID": "019-LKDHYD", "name": "Dameracherla", "area_km2": 11250.9, "n_test_obs": 3652, "NSE_ens": 0.2831, "MAE_ens": 17.012, "PBIAS_pct_ens": -4.1294, "NSE_tr": 0.7956, "MAE_tr": 7.7876}, {"Gauge_ID": "019-ukdpune", "name": "Shirdhon", "area_km2": 597.2, "n_test_obs": 3645, "NSE_ens": 0.1485, "MAE_ens": 0.8158, "PBIAS_pct_ens": -73.3697, "NSE_tr": 0.5092, "MAE_tr": 0.3161}, {"Gauge_ID": "021-LKDHYD", "name": "Keesara", "area_km2": 10296.4, "n_test_obs": 3652, "NSE_ens": 0.4858, "MAE_ens": 35.2712, "PBIAS_pct_ens": -22.0434, "NSE_tr": 0.8155, "MAE_tr": 20.3416}, {"Gauge_ID": "022-LKDHYD", "name": "Madhira", "area_km2": 1678.4, "n_test_obs": 3652, "NSE_ens": 0.3388, "MAE_ens": 10.4685, "PBIAS_pct_ens": -3.5725, "NSE_tr": 0.7487, "MAE_tr": 6.267}, {"Gauge_ID": "023-LKDHYD", "name": "Paleru bridge", "area_km2": 2705.2, "n_test_obs": 3652, "NSE_ens": 0.4939, "MAE_ens": 8.2528, "PBIAS_pct_ens": -0.8505, "NSE_tr": 0.7984, "MAE_tr": 4.8525}, {"Gauge_ID": "026-LKDHYD", "name": "Halia", "area_km2": 3251.2, "n_test_obs": 3652, "NSE_ens": 0.0242, "MAE_ens": 4.9979, "PBIAS_pct_ens": -67.3087, "NSE_tr": 0.6083, "MAE_tr": 1.1769}, {"Gauge_ID": "028-ukdpune", "name": "Sarati", "area_km2": 6764.4, "n_test_obs": 3651, "NSE_ens": 0.2788, "MAE_ens": 27.2298, "PBIAS_pct_ens": -16.7774, "NSE_tr": 0.6674, "MAE_tr": 17.1435}, {"Gauge_ID": "032-UKDPUNE", "name": "Koyna", "area_km2": 898.5, "n_test_obs": 3652, "NSE_ens": 0.2414, "MAE_ens": 40.0769, "PBIAS_pct_ens": -19.2589, "NSE_tr": 0.7805, "MAE_tr": 19.2112}], "DLSTM": [{"Gauge_ID": "001-CDBNG", "name": "Shimoga", "area_km2": 2695.9, "n_test_obs": 3620, "NSE_ens": 0.7837, "MAE_ens": 46.8429, "PBIAS_pct_ens": -10.9606, "NSE_tr": 0.9604, "MAE_tr": 23.3687}, {"Gauge_ID": "002-CDBNG", "name": "Honnali", "area_km2": 7395.3, "n_test_obs": 3651, "NSE_ens": 0.8146, "MAE_ens": 62.4614, "PBIAS_pct_ens": -10.2693, "NSE_tr": 0.9448, "MAE_tr": 34.2539}, {"Gauge_ID": "002-UKDPUNE", "name": "Warunji", "area_km2": 1914.5, "n_test_obs": 3652, "NSE_ens": 0.6056, "MAE_ens": 49.232, "PBIAS_pct_ens": -15.8378, "NSE_tr": 0.9494, "MAE_tr": 24.4888}, {"Gauge_ID": "003-CDBNG", "name": "Haralahalli", "area_km2": 14549.8, "n_test_obs": 3652, "NSE_ens": 0.8118, "MAE_ens": 69.6942, "PBIAS_pct_ens": -6.0811, "NSE_tr": 0.9433, "MAE_tr": 41.7554}, {"Gauge_ID": "003-LKDHYD", "name": "Huvinhedigi", "area_km2": 54248.6, "n_test_obs": 3652, "NSE_ens": 0.678, "MAE_ens": 268.6993, "PBIAS_pct_ens": 14.0355, "NSE_tr": 0.9086, "MAE_tr": 148.2186}, {"Gauge_ID": "003-UKDPUNE", "name": "Samdoli (seasonal)", "area_km2": 2034.6, "n_test_obs": 3648, "NSE_ens": 0.7298, "MAE_ens": 36.4785, "PBIAS_pct_ens": -9.4212, "NSE_tr": 0.9542, "MAE_tr": 18.3073}, {"Gauge_ID": "004-CDBNG", "name": "Marol", "area_km2": 5142.4, "n_test_obs": 3403, "NSE_ens": 0.8798, "MAE_ens": 20.4731, "PBIAS_pct_ens": 5.351, "NSE_tr": 0.9433, "MAE_tr": 17.8498}, {"Gauge_ID": "004-UKDPUNE", "name": "Arjunwad (seasonal)", "area_km2": 12640.0, "n_test_obs": 3652, "NSE_ens": 0.777, "MAE_ens": 101.2537, "PBIAS_pct_ens": -6.9893, "NSE_tr": 0.9531, "MAE_tr": 46.5134}, {"Gauge_ID": "005-UKDPUNE", "name": "Kurundwad", "area_km2": 15332.5, "n_test_obs": 3621, "NSE_ens": 0.821, "MAE_ens": 120.2437, "PBIAS_pct_ens": -8.1323, "NSE_tr": 0.9591, "MAE_tr": 63.503}, {"Gauge_ID": "005-cdbng", "name": "Byaladahalli", "area_km2": 2448.1, "n_test_obs": 3465, "NSE_ens": 0.2806, "MAE_ens": 8.1559, "PBIAS_pct_ens": -3.4775, "NSE_tr": 0.8687, "MAE_tr": 4.0831}, {"Gauge_ID": "006-UKDPUNE", "name": "Terwad (seasonal)", "area_km2": 2463.2, "n_test_obs": 3650, "NSE_ens": 0.6772, "MAE_ens": 52.6441, "PBIAS_pct_ens": -11.369, "NSE_tr": 0.9591, "MAE_tr": 24.4879}, {"Gauge_ID": "008-LKDHYD", "name": "Yadgir", "area_km2": 69441.7, "n_test_obs": 3630, "NSE_ens": 0.4715, "MAE_ens": 157.8762, "PBIAS_pct_ens": 2.6662, "NSE_tr": 0.8593, "MAE_tr": 69.0341}, {"Gauge_ID": "008-ukdpune", "name": "Gokak", "area_km2": 2838.2, "n_test_obs": 3652, "NSE_ens": 0.3687, "MAE_ens": 31.8109, "PBIAS_pct_ens": -23.9231, "NSE_tr": 0.784, "MAE_tr": 16.7026}, {"Gauge_ID": "009-ukdpune", "name": "Cholachagudda", "area_km2": 9905.0, "n_test_obs": 3652, "NSE_ens": 0.3657, "MAE_ens": 18.8019, "PBIAS_pct_ens": -32.1552, "NSE_tr": 0.6564, "MAE_tr": 11.4589}, {"Gauge_ID": "010-ukdpune", "name": "Narsingpur", "area_km2": 22137.6, "n_test_obs": 3648, "NSE_ens": 0.2589, "MAE_ens": 121.0184, "PBIAS_pct_ens": 38.8516, "NSE_tr": 0.8118, "MAE_tr": 57.5291}, {"Gauge_ID": "011-LKdhyd", "name": "Oollenur", "area_km2": 32796.2, "n_test_obs": 2479, "NSE_ens": 0.3675, "MAE_ens": 83.403, "PBIAS_pct_ens": -28.1513, "NSE_tr": 0.7749, "MAE_tr": 55.0841}, {"Gauge_ID": "011-ukdpune", "name": "Takli", "area_km2": 33297.4, "n_test_obs": 3652, "NSE_ens": 0.3754, "MAE_ens": 112.4452, "PBIAS_pct_ens": 30.7084, "NSE_tr": 0.8139, "MAE_tr": 60.3507}, {"Gauge_ID": "012-LKDHYD", "name": "T. ramapuram", "area_km2": 23354.6, "n_test_obs": 3652, "NSE_ens": 0.3792, "MAE_ens": 16.3209, "PBIAS_pct_ens": -34.1898, "NSE_tr": 0.8092, "MAE_tr": 5.861}, {"Gauge_ID": "013-lkdhyd", "name": "Mantralayam", "area_km2": 64492.6, "n_test_obs": 3590, "NSE_ens": 0.3847, "MAE_ens": 113.7614, "PBIAS_pct_ens": -24.7549, "NSE_tr": 0.6112, "MAE_tr": 83.9914}, {"Gauge_ID": "014-lkdhyd", "name": "Bawapuram", "area_km2": 66668.0, "n_test_obs": 3466, "NSE_ens": 0.3349, "MAE_ens": 102.8195, "PBIAS_pct_ens": -40.61, "NSE_tr": 0.4898, "MAE_tr": 81.0986}, {"Gauge_ID": "016-ukdpune", "name": "Dhond", "area_km2": 11269.2, "n_test_obs": 3652, "NSE_ens": 0.5065, "MAE_ens": 87.9546, "PBIAS_pct_ens": 45.8573, "NSE_tr": 0.9171, "MAE_tr": 33.2413}, {"Gauge_ID": "018-ukdpune", "name": "Kokangaon", "area_km2": 1469.2, "n_test_obs": 3649, "NSE_ens": 0.4197, "MAE_ens": 1.706, "PBIAS_pct_ens": -34.6674, "NSE_tr": 0.7045, "MAE_tr": 0.8075}, {"Gauge_ID": "019-LKDHYD", "name": "Dameracherla", "area_km2": 11250.9, "n_test_obs": 3652, "NSE_ens": 0.3245, "MAE_ens": 16.6092, "PBIAS_pct_ens": -3.9494, "NSE_tr": 0.8933, "MAE_tr": 6.6591}, {"Gauge_ID": "019-ukdpune", "name": "Shirdhon", "area_km2": 597.2, "n_test_obs": 3645, "NSE_ens": 0.2165, "MAE_ens": 0.7747, "PBIAS_pct_ens": -67.0544, "NSE_tr": 0.6598, "MAE_tr": 0.2464}, {"Gauge_ID": "021-LKDHYD", "name": "Keesara", "area_km2": 10296.4, "n_test_obs": 3652, "NSE_ens": 0.5987, "MAE_ens": 33.3273, "PBIAS_pct_ens": -17.739, "NSE_tr": 0.9238, "MAE_tr": 14.8862}, {"Gauge_ID": "022-LKDHYD", "name": "Madhira", "area_km2": 1678.4, "n_test_obs": 3652, "NSE_ens": 0.3967, "MAE_ens": 10.4529, "PBIAS_pct_ens": -0.1112, "NSE_tr": 0.8356, "MAE_tr": 4.9482}, {"Gauge_ID": "023-LKDHYD", "name": "Paleru bridge", "area_km2": 2705.2, "n_test_obs": 3652, "NSE_ens": 0.5731, "MAE_ens": 7.745, "PBIAS_pct_ens": -4.2048, "NSE_tr": 0.9138, "MAE_tr": 4.0477}, {"Gauge_ID": "026-LKDHYD", "name": "Halia", "area_km2": 3251.2, "n_test_obs": 3652, "NSE_ens": 0.0324, "MAE_ens": 4.992, "PBIAS_pct_ens": -65.1884, "NSE_tr": 0.7182, "MAE_tr": 1.0108}, {"Gauge_ID": "028-ukdpune", "name": "Sarati", "area_km2": 6764.4, "n_test_obs": 3651, "NSE_ens": 0.1738, "MAE_ens": 30.0629, "PBIAS_pct_ens": -21.7229, "NSE_tr": 0.6712, "MAE_tr": 17.2598}, {"Gauge_ID": "032-UKDPUNE", "name": "Koyna", "area_km2": 898.5, "n_test_obs": 3652, "NSE_ens": 0.2422, "MAE_ens": 40.1799, "PBIAS_pct_ens": -19.4621, "NSE_tr": 0.8426, "MAE_tr": 17.1235}]};
+
+const NS = "http://www.w3.org/2000/svg";
+const MODELS = ["LLSTM", "DLSTM"];
+const COLOR = { LLSTM: "var(--llstm)", DLSTM: "var(--dlstm)" };
+const M = {
+  NSE: { key: "NSE", label: "NSE", test: "NSE_ens", train: "NSE_tr", log: false, higherBetter: true,
+         fmt: v => v.toFixed(3) },
+  MAE: { key: "MAE", label: "MAE (m³/s)", test: "MAE_ens", train: "MAE_tr", log: true, higherBetter: false,
+         fmt: v => v < 10 ? v.toFixed(2) : v.toFixed(1) }
+};
+
+const dl = Object.fromEntries(DATA.DLSTM.map(r => [r.Gauge_ID, r]));
+const G = DATA.LLSTM.map(r => ({ id: r.Gauge_ID, name: r.name, area: r.area_km2, n: r.n_test_obs,
+                                 LLSTM: r, DLSTM: dl[r.Gauge_ID] }));
+let metric = M.NSE;
+
+/* ---------- helpers ---------- */
+function el(tag, attrs, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function txt(parent, x, y, s, attrs = {}) { const t = el("text", { x, y, ...attrs }, parent); t.textContent = s; return t; }
+const median = a => { const s = [...a].sort((x, y) => x - y), n = s.length; return n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2; };
+function scale(d0, d1, r0, r1, log) {
+  if (log) { const a = Math.log10(d0), b = Math.log10(d1); return v => r0 + (Math.log10(v) - a) / (b - a) * (r1 - r0); }
+  return v => r0 + (v - d0) / (d1 - d0) * (r1 - r0);
+}
+function niceTicks(lo, hi, n = 5) {
+  const raw = (hi - lo) / n, p = 10 ** Math.floor(Math.log10(raw)), m = raw / p;
+  const step = (m < 1.5 ? 1 : m < 3 ? 2 : m < 7 ? 5 : 10) * p, t = [];
+  for (let v = Math.ceil(lo / step - 1e-9) * step; v <= hi + 1e-9; v += step) t.push(+v.toFixed(10));
+  return t;
+}
+function logTicks(lo, hi) {
+  const t = [];
+  for (let e = Math.floor(Math.log10(lo)); e <= Math.ceil(Math.log10(hi)); e++)
+    for (const m of [1, 3]) { const v = m * 10 ** e; if (v >= lo && v <= hi) t.push(v); }
+  return t;
+}
+const tickFmt = v => v >= 1000 ? (v / 1000) + "k" : v >= 1 ? String(v) : String(+v.toFixed(3));
+function domainOf(vals, log) {
+  const lo = Math.min(...vals), hi = Math.max(...vals);
+  if (log) return [lo / 1.4, hi * 1.4];
+  return [Math.floor((lo - 0.02) * 10) / 10, Math.min(1, Math.ceil((hi + 0.02) * 10) / 10)];
+}
+function ticksFor(d, log) { return log ? logTicks(d[0], d[1]) : niceTicks(d[0], d[1]); }
+
+/* tooltip */
+const tip = document.getElementById("tip");
+function showTip(html, cx, cy) {
+  tip.innerHTML = html; tip.style.opacity = 1;
+  const r = tip.getBoundingClientRect(), pad = 14;
+  let x = cx + pad, y = cy + pad;
+  if (x + r.width > innerWidth - 8) x = cx - r.width - pad;
+  if (y + r.height > innerHeight - 8) y = cy - r.height - pad;
+  tip.style.left = Math.max(8, x) + "px"; tip.style.top = Math.max(8, y) + "px";
+}
+function hideTip() { tip.style.opacity = 0; }
+const sw = c => `<span class="sw" style="background:${c}"></span>`;
+function svgPoint(svg, e) { const p = svg.createSVGPoint(); p.x = e.clientX; p.y = e.clientY; return p.matrixTransform(svg.getScreenCTM().inverse()); }
+
+/* nearest-point hover for scatter / CDF */
+function attachNearest(svg, pts, radius = 26) {
+  const ring = el("circle", { r: 8, class: "ring", visibility: "hidden" }, svg);
+  svg.onpointermove = e => {
+    const p = svgPoint(svg, e); let best = null, bd = radius * radius;
+    for (const q of pts) { const d = (q.x - p.x) ** 2 + (q.y - p.y) ** 2; if (d < bd) { bd = d; best = q; } }
+    if (!best) { ring.setAttribute("visibility", "hidden"); hideTip(); return; }
+    ring.setAttribute("cx", best.x); ring.setAttribute("cy", best.y); ring.setAttribute("visibility", "visible");
+    showTip(best.html, e.clientX, e.clientY);
+  };
+  svg.onpointerleave = () => { ring.setAttribute("visibility", "hidden"); hideTip(); };
+}
+
+/* axes + grid */
+function frame(svg, o) {
+  const { W, H, m, x, y, xt, yt, xlab, ylab, xGrid = true } = o;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  for (const v of yt) {
+    el("line", { x1: m.l, x2: W - m.r, y1: y(v), y2: y(v), class: "gridline" }, svg);
+    txt(svg, m.l - 8, y(v) + 4, tickFmt(v), { "text-anchor": "end" });
+  }
+  if (xt) for (const v of xt) {
+    if (xGrid) el("line", { x1: x(v), x2: x(v), y1: m.t, y2: H - m.b, class: "gridline" }, svg);
+    txt(svg, x(v), H - m.b + 16, tickFmt(v), { "text-anchor": "middle" });
+  }
+  el("line", { x1: m.l, x2: W - m.r, y1: H - m.b, y2: H - m.b, class: "axisline" }, svg);
+  if (xlab) txt(svg, (m.l + W - m.r) / 2, H - 6, xlab, { "text-anchor": "middle", class: "axlab" });
+  if (ylab) txt(svg, 14, (m.t + H - m.b) / 2, ylab, { "text-anchor": "middle", class: "axlab",
+                    transform: `rotate(-90 14 ${(m.t + H - m.b) / 2})` });
+}
+const better = (d, l) => metric.higherBetter ? d > l : d < l;
+
+/* ---------- legends ---------- */
+function drawLegends() {
+  const dot = c => `<svg width="10" height="10"><circle cx="5" cy="5" r="5" fill="${c}"/></svg>`;
+  const ln = (c, dash) => `<svg width="24" height="10"><line x1="0" x2="24" y1="5" y2="5" stroke="${c}" stroke-width="2" ${dash ? 'stroke-dasharray="5 4"' : ""}/></svg>`;
+  document.querySelectorAll('[data-legend="models"]').forEach(n =>
+    n.innerHTML = MODELS.map(k => `<span>${dot(COLOR[k])}${k}</span>`).join(""));
+  document.querySelectorAll('[data-legend="winner"]').forEach(n =>
+    n.innerHTML = `<span>${dot(COLOR.DLSTM)}DLSTM better</span><span>${dot(COLOR.LLSTM)}LLSTM better</span>`);
+  document.querySelectorAll('[data-legend="lines"]').forEach(n =>
+    n.innerHTML = MODELS.map(k => `<span>${ln(COLOR[k])}${k} test</span><span>${ln(COLOR[k], true)}${k} train</span>`).join(""));
+}
+
+/* ---------- chart 1: train vs test scatter ---------- */
+function chartTrainTest() {
+  const svg = document.getElementById("c-tt"); svg.innerHTML = "";
+  const W = 440, H = 400, m = { t: 12, r: 14, b: 44, l: 52 };
+  const vals = G.flatMap(g => MODELS.flatMap(k => [g[k][metric.train], g[k][metric.test]]));
+  const d = domainOf(vals, metric.log);
+  const x = scale(d[0], d[1], m.l, W - m.r, metric.log), y = scale(d[0], d[1], H - m.b, m.t, metric.log);
+  const t = ticksFor(d, metric.log);
+  frame(svg, { W, H, m, x, y, xt: t, yt: t, xlab: `Train ${metric.label}`, ylab: `Test ${metric.label}` });
+  el("line", { x1: x(d[0]), y1: y(d[0]), x2: x(d[1]), y2: y(d[1]), class: "oneone" }, svg);
+  const lbl = metric.higherBetter ? ["test better than train", "test worse than train"] : ["test worse than train", "test better than train"];
+  txt(svg, m.l + 8, m.t + 14, "↖ " + lbl[0], { class: "region" });
+  txt(svg, W - m.r - 8, H - m.b - 8, lbl[1] + " ↘", { class: "region", "text-anchor": "end" });
+  const pts = [];
+  for (const k of MODELS) for (const g of G) {
+    const px = x(g[k][metric.train]), py = y(g[k][metric.test]);
+    el("circle", { cx: px, cy: py, r: 4.5, fill: COLOR[k], stroke: "var(--surface)", "stroke-width": 1.5 }, svg);
+    pts.push({ x: px, y: py, html: `<b>${g.name}</b> <span class="muted">${g.id}</span>
+      <div class="row">${sw(COLOR[k])}${k}</div>
+      <div class="row">Train ${metric.fmt(g[k][metric.train])} → Test ${metric.fmt(g[k][metric.test])}</div>` });
+  }
+  attachNearest(svg, pts);
+  const med = k => median(G.map(g => g[k][metric.train] - g[k][metric.test]));
+  document.getElementById("sub-tt").textContent = metric.higherBetter
+    ? `Each dot is a gauge. Below the dashed 1:1 line, the gauge scores lower in testing. Median drop: LLSTM ${med("LLSTM").toFixed(2)}, DLSTM ${med("DLSTM").toFixed(2)}.`
+    : `Each dot is a gauge (log axes). Above the dashed 1:1 line, test error is higher than train error. Median test/train ratio: LLSTM ${median(G.map(g => g.LLSTM.MAE_ens / g.LLSTM.MAE_tr)).toFixed(2)}×, DLSTM ${median(G.map(g => g.DLSTM.MAE_ens / g.DLSTM.MAE_tr)).toFixed(2)}×.`;
+}
+
+/* ---------- chart 2: head-to-head scatter ---------- */
+function chartHeadToHead() {
+  const svg = document.getElementById("c-hh"); svg.innerHTML = "";
+  const W = 440, H = 400, m = { t: 12, r: 14, b: 44, l: 52 };
+  const vals = G.flatMap(g => [g.LLSTM[metric.test], g.DLSTM[metric.test]]);
+  const d = domainOf(vals, metric.log);
+  const x = scale(d[0], d[1], m.l, W - m.r, metric.log), y = scale(d[0], d[1], H - m.b, m.t, metric.log);
+  const t = ticksFor(d, metric.log);
+  frame(svg, { W, H, m, x, y, xt: t, yt: t, xlab: `LLSTM test ${metric.label}`, ylab: `DLSTM test ${metric.label}` });
+  el("line", { x1: x(d[0]), y1: y(d[0]), x2: x(d[1]), y2: y(d[1]), class: "oneone" }, svg);
+  const lbl = metric.higherBetter ? ["DLSTM better", "LLSTM better"] : ["LLSTM better", "DLSTM better"];
+  txt(svg, m.l + 8, m.t + 14, "↖ " + lbl[0], { class: "region" });
+  txt(svg, W - m.r - 8, H - m.b - 8, lbl[1] + " ↘", { class: "region", "text-anchor": "end" });
+  const pts = []; let wins = 0;
+  for (const g of G) {
+    const l = g.LLSTM[metric.test], dv = g.DLSTM[metric.test], w = better(dv, l) ? "DLSTM" : "LLSTM";
+    if (w === "DLSTM") wins++;
+    const px = x(l), py = y(dv);
+    el("circle", { cx: px, cy: py, r: 4.5, fill: COLOR[w], stroke: "var(--surface)", "stroke-width": 1.5 }, svg);
+    pts.push({ x: px, y: py, html: `<b>${g.name}</b> <span class="muted">${g.id}</span>
+      <div class="row">${sw(COLOR.LLSTM)}LLSTM ${metric.fmt(l)}</div>
+      <div class="row">${sw(COLOR.DLSTM)}DLSTM ${metric.fmt(dv)}</div>` });
+  }
+  attachNearest(svg, pts);
+  document.getElementById("sub-hh").textContent =
+    `Each dot is a gauge, colored by which model did better. DLSTM is better at ${wins} of ${G.length} gauges.`;
+}
+
+/* ---------- chart 3: CDF ---------- */
+function chartCDF() {
+  const svg = document.getElementById("c-cdf"); svg.innerHTML = "";
+  const W = 880, H = 330, m = { t: 12, r: 18, b: 44, l: 52 };
+  const vals = G.flatMap(g => MODELS.flatMap(k => [g[k][metric.train], g[k][metric.test]]));
+  const d = domainOf(vals, metric.log);
+  const x = scale(d[0], d[1], m.l, W - m.r, metric.log), y = scale(0, 1, H - m.b, m.t, false);
+  frame(svg, { W, H, m, x, y, xt: ticksFor(d, metric.log), yt: [0, 0.25, 0.5, 0.75, 1],
+               xlab: metric.label, ylab: "Fraction of gauges ≤ x" });
+  const pts = [];
+  for (const k of MODELS) for (const per of ["train", "test"]) {
+    const s = G.map(g => ({ v: g[k][metric[per]], g })).sort((a, b) => a.v - b.v), n = s.length;
+    let dpath = `M${x(s[0].v)},${y(0)}`;
+    s.forEach((p, i) => { dpath += ` V${y((i + 1) / n)}`; if (i < n - 1) dpath += ` H${x(s[i + 1].v)}`; });
+    el("path", { d: dpath, fill: "none", stroke: COLOR[k], "stroke-width": 2,
+                 ...(per === "train" ? { "stroke-dasharray": "5 4" } : {}) }, svg);
+    s.forEach((p, i) => pts.push({ x: x(p.v), y: y((i + 1) / n), html: `<b>${p.g.name}</b> <span class="muted">${p.g.id}</span>
+      <div class="row">${sw(COLOR[k])}${k} ${per}: ${metric.fmt(p.v)}</div>
+      <div class="muted">${i + 1} of ${n} gauges at or below this</div>` }));
+  }
+  attachNearest(svg, pts, 20);
+  document.getElementById("sub-cdf").textContent = metric.higherBetter
+    ? "Cumulative distribution. A curve further right means higher NSE across the gauges. The gap between dashed (train) and solid (test) lines is the generalisation loss."
+    : "Cumulative distribution, log x-axis. A curve further left means lower error. The gap between dashed (train) and solid (test) lines is the generalisation loss.";
+}
+
+/* ---------- chart 4: per-gauge line ---------- */
+function chartPerGauge() {
+  const svg = document.getElementById("c-pg"); svg.innerHTML = "";
+  const S = [...G].sort((a, b) => a.area - b.area);
+  const W = 880, H = 390, m = { t: 12, r: 18, b: 110, l: 52 };
+  const vals = S.flatMap(g => MODELS.flatMap(k => [g[k][metric.train], g[k][metric.test]]));
+  const d = domainOf(vals, metric.log);
+  const step = (W - m.l - m.r) / (S.length - 1);
+  const x = i => m.l + i * step, y = scale(d[0], d[1], H - m.b, m.t, metric.log);
+  frame(svg, { W, H, m, x, y, yt: ticksFor(d, metric.log), ylab: metric.label });
+  S.forEach((g, i) => txt(svg, x(i) + 3, H - m.b + 12, g.name.replace(" (seasonal)", "*"),
+    { "text-anchor": "end", transform: `rotate(-55 ${x(i) + 3} ${H - m.b + 12})` }));
+  txt(svg, W - m.r, H - 6, "smaller → larger catchment   (* seasonal)", { "text-anchor": "end" });
+  for (const k of MODELS) for (const per of ["train", "test"]) {
+    const dpath = S.map((g, i) => `${i ? "L" : "M"}${x(i)},${y(g[k][metric[per]])}`).join(" ");
+    el("path", { d: dpath, fill: "none", stroke: COLOR[k], "stroke-width": 2, "stroke-linejoin": "round",
+                 ...(per === "train" ? { "stroke-dasharray": "5 4", opacity: 0.85 } : {}) }, svg);
+    if (per === "test") S.forEach((g, i) => el("circle", { cx: x(i), cy: y(g[k][metric.test]), r: 4,
+      fill: COLOR[k], stroke: "var(--surface)", "stroke-width": 1.5 }, svg));
+  }
+  const xh = el("line", { y1: m.t, y2: H - m.b, class: "xhair", visibility: "hidden" }, svg);
+  svg.onpointermove = e => {
+    const p = svgPoint(svg, e);
+    if (p.x < m.l - step / 2 || p.x > W - m.r + step / 2 || p.y > H - m.b + 4) { xh.setAttribute("visibility", "hidden"); hideTip(); return; }
+    const i = Math.max(0, Math.min(S.length - 1, Math.round((p.x - m.l) / step))), g = S[i];
+    xh.setAttribute("x1", x(i)); xh.setAttribute("x2", x(i)); xh.setAttribute("visibility", "visible");
+    showTip(`<b>${g.name}</b> <span class="muted">${g.id} · ${g.area.toLocaleString()} km²</span>` +
+      MODELS.map(k => `<div class="row">${sw(COLOR[k])}${k}: test ${metric.fmt(g[k][metric.test])}, train ${metric.fmt(g[k][metric.train])}</div>`).join(""),
+      e.clientX, e.clientY);
+  };
+  svg.onpointerleave = () => { xh.setAttribute("visibility", "hidden"); hideTip(); };
+  document.getElementById("sub-pg").textContent = metric.higherBetter
+    ? "Solid lines with dots are test NSE; dashed lines are train NSE. Skill does not track catchment size."
+    : "Solid lines with dots are test MAE; dashed lines are train MAE (log scale). MAE grows with catchment size because flows are larger.";
+}
+
+/* ---------- chart 5: difference bars ---------- */
+function chartDiff() {
+  const svg = document.getElementById("c-diff"); svg.innerHTML = "";
+  const gain = g => metric.higherBetter
+    ? g.DLSTM.NSE_ens - g.LLSTM.NSE_ens
+    : (g.LLSTM.MAE_ens - g.DLSTM.MAE_ens) / g.LLSTM.MAE_ens * 100;
+  const S = G.map(g => ({ g, v: gain(g) })).sort((a, b) => b.v - a.v);
+  const rowH = 18, m = { t: 8, r: 24, b: 40, l: 150 }, W = 880, H = m.t + m.b + rowH * S.length;
+  const lim = Math.max(...S.map(s => Math.abs(s.v))) * 1.08;
+  const x = scale(-lim, lim, m.l, W - m.r, false), y = i => m.t + i * rowH;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  for (const v of niceTicks(-lim, lim, 6)) {
+    el("line", { x1: x(v), x2: x(v), y1: m.t, y2: H - m.b, class: "gridline" }, svg);
+    txt(svg, x(v), H - m.b + 16, (v > 0 ? "+" : "") + (+v.toFixed(3)) + (metric.higherBetter ? "" : "%"), { "text-anchor": "middle" });
+  }
+  el("line", { x1: x(0), x2: x(0), y1: m.t, y2: H - m.b, class: "axisline" }, svg);
+  txt(svg, (m.l + W - m.r) / 2, H - 6, metric.higherBetter ? "Test NSE, DLSTM − LLSTM" : "Test MAE reduction by DLSTM (% of LLSTM MAE)",
+      { "text-anchor": "middle", class: "axlab" });
+  const pts = [];
+  S.forEach((s, i) => {
+    const w = s.v >= 0 ? "DLSTM" : "LLSTM", x0 = x(0), x1 = x(s.v), bh = rowH - 6;
+    const left = Math.min(x0, x1), wd = Math.max(1, Math.abs(x1 - x0)), r = Math.min(4, wd, bh / 2);
+    // rounded on the data end only
+    const top = y(i) + 3, bot = top + bh;
+    const dpath = s.v >= 0
+      ? `M${left},${top} H${left + wd - r} Q${left + wd},${top} ${left + wd},${top + r} V${bot - r} Q${left + wd},${bot} ${left + wd - r},${bot} H${left} Z`
+      : `M${left + wd},${top} H${left + r} Q${left},${top} ${left},${top + r} V${bot - r} Q${left},${bot} ${left + r},${bot} H${left + wd} Z`;
+    el("path", { d: dpath, fill: COLOR[w] }, svg);
+    txt(svg, m.l - 8, y(i) + rowH / 2 + 4, s.g.name, { "text-anchor": "end" });
+    pts.push({ x: (x0 + x1) / 2, y: y(i) + rowH / 2, html: `<b>${s.g.name}</b> <span class="muted">${s.g.id}</span>
+      <div class="row">${sw(COLOR.LLSTM)}LLSTM ${metric.fmt(s.g.LLSTM[metric.test])}</div>
+      <div class="row">${sw(COLOR.DLSTM)}DLSTM ${metric.fmt(s.g.DLSTM[metric.test])}</div>
+      <div class="muted">${metric.higherBetter ? "Δ NSE " + (s.v > 0 ? "+" : "") + s.v.toFixed(3) : "MAE change " + (s.v > 0 ? "−" : "+") + Math.abs(s.v).toFixed(1) + "%"}</div>` });
+  });
+  // row hover: whole row is the hit target
+  svg.onpointermove = e => {
+    const p = svgPoint(svg, e), i = Math.floor((p.y - m.t) / rowH);
+    if (i < 0 || i >= S.length) { hideTip(); return; }
+    showTip(pts[i].html, e.clientX, e.clientY);
+  };
+  svg.onpointerleave = hideTip;
+  document.getElementById("sub-diff").textContent = metric.higherBetter
+    ? "Bars to the right mean DLSTM has the higher test NSE at that gauge."
+    : "MAE change as a percent of LLSTM's MAE, so large and small rivers are comparable. Bars to the right mean DLSTM has the lower test error.";
+}
+
+/* ---------- tiles, findings, table ---------- */
+function drawTiles() {
+  const pair = (f, k) => `<div><small>LLSTM</small>${f(G.map(g => g.LLSTM[k]))}</div><div><small>DLSTM</small>${f(G.map(g => g.DLSTM[k]))}</div>`;
+  const nse = a => median(a).toFixed(2), mae = a => median(a).toFixed(1);
+  const winsN = G.filter(g => g.DLSTM.NSE_ens > g.LLSTM.NSE_ens).length;
+  const winsM = G.filter(g => g.DLSTM.MAE_ens < g.LLSTM.MAE_ens).length;
+  document.getElementById("tiles").innerHTML = `
+    <div class="tile"><div class="label">Median test NSE</div><div class="pair">${pair(nse, "NSE_ens")}</div></div>
+    <div class="tile"><div class="label">Median train NSE</div><div class="pair">${pair(nse, "NSE_tr")}</div></div>
+    <div class="tile"><div class="label">Median test MAE (m³/s)</div><div class="pair">${pair(mae, "MAE_ens")}</div></div>
+    <div class="tile"><div class="label">Gauges where DLSTM beats LLSTM in test</div>
+      <div class="pair"><div><small>NSE</small>${winsN}/${G.length}</div><div><small>MAE</small>${winsM}/${G.length}</div></div></div>`;
+  const low = k => G.filter(g => g[k].NSE_ens < 0.3).length, hi = k => G.filter(g => g[k].NSE_ens > 0.7).length;
+  document.getElementById("findings").innerHTML = `
+    <li><b>DLSTM is the stronger model.</b> It has the higher test NSE at ${winsN} of ${G.length} gauges and the lower test MAE at ${winsM}.</li>
+    <li><b>Both models lose a lot of skill out of sample.</b> Median NSE falls from about ${nse(G.map(g => g.LLSTM.NSE_tr))} to ${nse(G.map(g => g.LLSTM.NSE_ens))} (LLSTM) and ${nse(G.map(g => g.DLSTM.NSE_tr))} to ${nse(G.map(g => g.DLSTM.NSE_ens))} (DLSTM). Test MAE is roughly double train MAE.</li>
+    <li><b>The drop is consistent, not random.</b> Gauges that fit well in training also test well, so the ranking of gauges hardly changes between periods.</li>
+    <li><b>Weak gauges.</b> Test NSE is below 0.3 at ${low("LLSTM")} gauges for LLSTM and ${low("DLSTM")} for DLSTM, and above 0.7 at ${hi("LLSTM")} and ${hi("DLSTM")}. Halia is near zero for both.</li>`;
+}
+
+let sortKey = "area", sortDir = 1;
+function drawTable() {
+  const cols = [
+    ["id", "Gauge", g => g.id], ["name", "Name", g => g.name], ["area", "Area km²", g => g.area],
+    ["Ltr", "LLSTM train", g => g.LLSTM[metric.train]], ["Lte", "LLSTM test", g => g.LLSTM[metric.test]],
+    ["Dtr", "DLSTM train", g => g.DLSTM[metric.train]], ["Dte", "DLSTM test", g => g.DLSTM[metric.test]],
+    ["dd", "Δ test (D − L)", g => g.DLSTM[metric.test] - g.LLSTM[metric.test]]];
+  const c = cols.find(c => c[0] === sortKey) || cols[2];
+  const S = [...G].sort((a, b) => { const p = c[2](a), q = c[2](b); return (p < q ? -1 : p > q ? 1 : 0) * sortDir; });
+  const f = (k, v) => k === "area" ? v.toLocaleString() : typeof v === "number" ? (k === "dd" && v > 0 ? "+" : "") + metric.fmt(v) : v;
+  const tbl = document.getElementById("tbl");
+  tbl.innerHTML = `<thead><tr>${cols.map(c => `<th data-k="${c[0]}">${c[1]}${c[0] === sortKey ? (sortDir > 0 ? " ▲" : " ▼") : ""}</th>`).join("")}</tr></thead>
+    <tbody>${S.map(g => `<tr>${cols.map(c => `<td>${f(c[0], c[2](g))}</td>`).join("")}</tr>`).join("")}</tbody>`;
+  tbl.querySelectorAll("th").forEach(th => th.onclick = () => {
+    const k = th.dataset.k; sortDir = k === sortKey ? -sortDir : 1; sortKey = k; drawTable(); });
+}
+
+function render() {
+  document.getElementById("hint").textContent = metric.higherBetter ? "Higher NSE is better (1 = perfect)." : "Lower MAE is better. Axes are log scale.";
+  chartTrainTest(); chartHeadToHead(); chartCDF(); chartPerGauge(); chartDiff(); drawTable();
+}
+document.querySelectorAll(".seg button").forEach(b => b.onclick = () => {
+  metric = M[b.dataset.metric];
+  document.querySelectorAll(".seg button").forEach(o => o.setAttribute("aria-pressed", o === b ? "true" : "false"));
+  render();
+});
+drawLegends(); drawTiles();
+if (location.hash.toLowerCase() === "#mae") document.querySelector('.seg button[data-metric="MAE"]').click();
+else render();
+</script>
+</body>
+</html>

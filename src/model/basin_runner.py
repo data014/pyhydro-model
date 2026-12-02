@@ -19,6 +19,9 @@ predicted once after training. Workbook <MODEL>_results.xlsx (rewritten after ev
 
 plots/ (150 dpi): <MODEL>_test_nse_per_gauge, <MODEL>_train_vs_test_nse, <MODEL>_test_nse_map,
 hydrographs/<MODEL>_<code>_test (one per gauge), and test_nse_cdf (every model with a workbook in this folder).
+predictions/<MODEL>_<code>.csv (one per gauge): date, split, observed (original record, NaN if unobserved),
+outlier_dropped (train days left out of the loss), s1 .. sN: every seed's final-weights prediction on the train
+and test days. `python -m model.nse_cdf` reads these for the train / test NSE CDFs; it never trains.
 Per gauge and seed only models/<code>/<MODEL>_<code>_S<seed>_config.json is written: no weights, no history.
 
     python -m model.basin_runner --basin 04 --phase all
@@ -200,9 +203,30 @@ def results_table(gauge_ids, scores, n_seeds) -> pd.DataFrame:
     return table
 
 
+def days_of_split(data, cfg, *splits):
+    """Every day of `splits` with a full input window, observed or not, in date order."""
+    return np.flatnonzero(np.isin(data.split_of_day, splits) & (np.arange(data.n_days) >= cfg.warmup_days))
+
+
 def days_of_test(data, cfg):
     """Every test-split day with a full input window, observed or not (the hydrograph spans them all)."""
-    return np.flatnonzero((data.split_of_day == "test") & (np.arange(data.n_days) >= cfg.warmup_days))
+    return days_of_split(data, cfg, "test")
+
+
+def write_predictions(path, data, raw, predictions, days):
+    """One gauge's seed predictions on `days` -> csv: date, split, observed, outlier_dropped, s1 .. sN.
+
+    `raw` is the gauge data before outlier treatment: `observed` is the original record (NaN where unobserved)
+    and `outlier_dropped` marks days observed there but removed from the treated record in `data`."""
+    days = np.asarray(days)
+    observed = np.where(raw.raw_has_observation, raw.raw_observed_cms, np.nan)
+    frame = pd.DataFrame({"date": data.dates[days].strftime("%Y-%m-%d"), "split": data.split_of_day[days],
+                          "observed": observed[days],
+                          "outlier_dropped": (raw.raw_has_observation & ~data.raw_has_observation)[days]})
+    for i, predicted in sorted(predictions.items()):
+        frame[f"s{i}"] = predicted[days]
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    frame.to_csv(path, index=False, float_format="%.4f")
 
 
 def gauge_test_scores(target, predictions) -> tuple[dict, np.ndarray | None]:
@@ -250,15 +274,15 @@ def remove_stale(path):
         raise SystemExit(f"cannot overwrite {path}: close it (Excel?) and rerun") from error
 
 
-def train_seed(cfg, data, target, inputs, epochs, test_days):
-    """One seed of one gauge: seed, build, train; then predict the test days once with the final weights.
-    Writes only the run's config json (no weights, no history).
-    Returns (final-epoch train summary, [T] prediction that is NaN off the test days)."""
+def train_seed(cfg, data, target, inputs, epochs, predict_days):
+    """One seed of one gauge: seed, build, train; then predict `predict_days` (train + test) once with the final
+    weights. Writes only the run's config json (no weights, no history).
+    Returns (final-epoch train summary, [T] prediction that is NaN off `predict_days`)."""
     seed_everything(cfg.random_seed)
     model = build_model(inputs, data, target, cfg)
     model, history = fit_fixed_epochs(model, inputs, target, cfg, epochs)
     summary = summarize_history(history)
-    predicted = predict(model, inputs, test_days)[0] if len(test_days) else np.full(data.n_days, np.nan)
+    predicted = predict(model, inputs, predict_days)[0] if len(predict_days) else np.full(data.n_days, np.nan)
     mask = target.split_masks["test"]
     test = split_scores(target.observed_cms[mask], predicted[mask], TEST_METRICS)
     print("  test: " + ", ".join(f"{m} {v:.3f}" for m, v in test.items()) + f" ({int(mask.sum())} observed days)")
@@ -270,8 +294,8 @@ def train_seed(cfg, data, target, inputs, epochs, test_days):
                 "test": {**test, "n_test_obs": int(mask.sum())},
                 "n_train_days": int(target.split_masks["train"].sum()), "n_units": data.n_units,
                 "dynamic_inputs": inputs.dynamic_names, "static_inputs": data.static_names,
-                "note": "final-epoch weights (not saved); no validation set; the test split is run once after "
-                        "training, for metrics only",
+                "note": "final-epoch weights (not saved); no validation set; the train and test splits are run "
+                        "once after training (predictions/ csv), the test split for metrics only",
                 "config": vars(cfg)})
     return summary, predicted
 
@@ -317,9 +341,11 @@ def plot_models_cdf(run_cfg):
 
 
 def remove_stale_plots(run_cfg, label):
-    """Delete this model's plots of an earlier run, so gauges no longer selected leave no hydrograph behind."""
+    """Delete this model's plots and predictions of an earlier run, so gauges no longer selected leave nothing
+    behind."""
     plot_dir = run_cfg.run_dir / "plots"
-    for path in [*plot_dir.glob(f"{label}_*.png"), *(plot_dir / "hydrographs").glob(f"{label}_*.png")]:
+    for path in [*plot_dir.glob(f"{label}_*.png"), *(plot_dir / "hydrographs").glob(f"{label}_*.png"),
+                 *(run_cfg.run_dir / "predictions").glob(f"{label}_*.csv")]:
         path.unlink(missing_ok=True)
 
 
@@ -351,8 +377,8 @@ def train_basin(run_cfg: BasinRunConfig) -> dict:
             print(f"\n=== {model_name} | gauge {g}/{len(gauge_ids)}: {gauge_id} ===")
             base = run_cfg.gauge_config(model_name, gauge_id, run_cfg.seeds[0])
             try:                                                    # seed-independent: load once per gauge
-                data = load_gauge_data(base)
-                data, _ = treat_outliers(data, base)
+                raw = load_gauge_data(base)                         # original record, kept for predictions/
+                data, _ = treat_outliers(raw, base)
                 target = build_target(data, base)
                 inputs = make_tensors(data, target, base)
             except Exception as error:  # log the gauge, go on
@@ -360,15 +386,19 @@ def train_basin(run_cfg: BasinRunConfig) -> dict:
                 errors.append({"model": model_name, "Gauge_ID": gauge_id, "seed": None, "error": repr(error)})
             else:
                 test_days, predictions = days_of_test(data, base), {}
+                predict_days = days_of_split(data, base, "train", "test")
                 for i, seed in enumerate(run_cfg.seeds, 1):
                     print(f"-- seed {seed} (s{i})")
                     try:
                         scores[(gauge_id, i)], predictions[i] = train_seed(
-                            replace(base, random_seed=seed), data, target, inputs, run_cfg.epochs, test_days)
+                            replace(base, random_seed=seed), data, target, inputs, run_cfg.epochs, predict_days)
                     except Exception as error:
                         print(f"FAILED {model_name} {gauge_id} seed {seed}: {error!r}")
                         errors.append({"model": model_name, "Gauge_ID": gauge_id, "seed": seed,
                                        "error": repr(error)})
+                if predictions:
+                    write_predictions(run_cfg.run_dir / "predictions" / f"{label}_{gauge_id}.csv",
+                                      data, raw, predictions, predict_days)
                 test_rows[gauge_id], ensemble = gauge_test_scores(target, predictions)
                 if ensemble is not None and len(test_days):
                     row = test_rows[gauge_id]

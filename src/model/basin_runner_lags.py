@@ -9,6 +9,7 @@ Outputs never overwrite `basin_runner`'s:
 
     outputs/<basin_id>_<name>/models/basin_run_lags/<MODEL>_lags_results.xlsx      test_metrics / train / summary
     outputs/<basin_id>_<name>/models/basin_run_lags/plots/<MODEL>-lags_*.png, hydrographs/, test_nse_cdf.png
+    outputs/<basin_id>_<name>/models/basin_run_lags/predictions/<MODEL>-lags_<code>.csv  train + test, per seed
     outputs/<basin_id>_<name>/models/<station_code>/<MODEL>-lags_<code>_S<seed>_config.json
 
     python -m model.basin_runner_lags --basin 04 --phase all --models LLSTM

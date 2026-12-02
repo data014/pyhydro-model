@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DLSTM vs LLSTM Parameters</title>
+<style>
+  :root {
+    --bg: #f7f6f2;
+    --surface: #ffffff;
+    --ink: #1d1f23;
+    --muted: #5f6570;
+    --line: #e3e1da;
+    --accent: #c2410c;          /* static features: the difference */
+    --accent-soft: #fde9dc;
+    --rain: #2f6f9f;
+    --met: #5b8fb9;
+    --rec: #7c6fb0;
+    --bias: #a39bc9;
+    --head: #3f8f6b;
+    --chip: #eef1f4;
+    --code-bg: #f1efe9;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #15171a;
+      --surface: #1d2024;
+      --ink: #e9e7e2;
+      --muted: #9aa0a8;
+      --line: #2e3238;
+      --accent: #fb923c;
+      --accent-soft: #3a2416;
+      --rain: #5fa3d6;
+      --met: #8bbbe0;
+      --rec: #a99de0;
+      --bias: #c9c2ef;
+      --head: #63c495;
+      --chip: #272b31;
+      --code-bg: #24272c;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #15171a;
+    --surface: #1d2024;
+    --ink: #e9e7e2;
+    --muted: #9aa0a8;
+    --line: #2e3238;
+    --accent: #fb923c;
+    --accent-soft: #3a2416;
+    --rain: #5fa3d6;
+    --met: #8bbbe0;
+    --rec: #a99de0;
+    --bias: #c9c2ef;
+    --head: #63c495;
+    --chip: #272b31;
+    --code-bg: #24272c;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 900px; margin: 0 auto; padding: 40px 16px 64px; }
+  h1 { font-size: 1.9rem; line-height: 1.2; margin: 0 0 8px; letter-spacing: -0.01em; }
+  h2 { font-size: 1.2rem; margin: 48px 0 12px; }
+  p { margin: 0 0 12px; }
+  .lede { color: var(--muted); font-size: 1.05rem; max-width: 62ch; }
+  code, .mono { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 0.9em; }
+  code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+  .num { font-variant-numeric: tabular-nums; }
+
+  /* headline numbers */
+  .totals { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 28px 0 8px; }
+  .tile { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
+  .tile .label { color: var(--muted); font-size: 0.85rem; }
+  .tile .value { font-size: 1.7rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .tile.diff { background: var(--accent-soft); border-color: transparent; }
+  .tile.diff .value { color: var(--accent); }
+  .tile .sub { font-size: 0.85rem; color: var(--muted); }
+
+  .equation {
+    background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+    padding: 18px; text-align: center; font-size: 1.15rem; margin-top: 12px;
+  }
+  .equation b { color: var(--accent); }
+
+  /* input vectors */
+  .model { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; margin-bottom: 12px; }
+  .model-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+  .model-head strong { font-size: 1.05rem; }
+  .model-head span { color: var(--muted); font-size: 0.9rem; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--chip); border-radius: 999px; padding: 3px 10px; font-size: 0.85rem; white-space: nowrap;
+  }
+  .chip i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .chip.wide { padding-right: 12px; }
+  .chip.static { background: var(--accent-soft); color: var(--ink); }
+  .chip.dropped { background: transparent; border: 1px dashed var(--line); color: var(--muted); text-decoration: line-through; }
+  .count { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--muted); font-size: 0.9rem; }
+
+  /* stacked bars */
+  .bars { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
+  .bar-row { display: grid; grid-template-columns: 70px 1fr 64px; align-items: center; gap: 10px; margin: 10px 0; }
+  .bar-row .name { font-weight: 600; font-size: 0.9rem; }
+  .bar-row .total { text-align: right; font-variant-numeric: tabular-nums; font-size: 0.9rem; color: var(--muted); }
+  .bar { display: flex; height: 26px; border-radius: 6px; overflow: hidden; background: var(--chip); }
+  .bar div { height: 100%; }
+  .bar div + div { border-left: 2px solid var(--surface); }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 14px; font-size: 0.85rem; color: var(--muted); }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+
+  /* table */
+  .table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.92rem; min-width: 560px; }
+  th, td { padding: 10px 14px; text-align: left; border-bottom: 1px solid var(--line); }
+  th { font-weight: 600; color: var(--muted); font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; }
+  td.r, th.r { text-align: right; font-variant-numeric: tabular-nums; }
+  tr:last-child td { border-bottom: 0; }
+  tr.hl td { background: var(--accent-soft); }
+  tr.hl td.d { color: var(--accent); font-weight: 650; }
+  tr.sum td { font-weight: 650; border-top: 2px solid var(--line); }
+  td .shape { color: var(--muted); font-size: 0.85em; }
+
+  /* why */
+  .why { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
+  .card h3 { margin: 0 0 6px; font-size: 1rem; }
+  .card p { color: var(--muted); font-size: 0.95rem; margin: 0; }
+  .card p + p { margin-top: 8px; }
+  ul.notes { padding-left: 20px; margin: 0; }
+  ul.notes li { margin-bottom: 8px; }
+  .src { font-size: 0.85rem; color: var(--muted); margin-top: 40px; border-top: 1px solid var(--line); padding-top: 16px; }
+
+  @media (max-width: 640px) {
+    h1 { font-size: 1.5rem; }
+    .totals { grid-template-columns: 1fr; }
+    .why { grid-template-columns: 1fr; }
+    .bar-row { grid-template-columns: 56px 1fr; }
+    .bar-row .total { grid-column: 2; text-align: left; margin-top: -6px; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+  <h1>Why DLSTM has 896 more parameters than LLSTM</h1>
+  <p class="lede">Both runs from <code>basin_runner_lags</code> use the same network: an LSTM with 32 hidden units
+    and a 32&nbsp;→&nbsp;32&nbsp;→&nbsp;1 head. The only difference is the input vector. DLSTM also feeds 7 static
+    catchment attributes, and each input costs 128 weights in the LSTM.</p>
+
+  <div class="totals">
+    <div class="tile">
+      <div class="label">DLSTM-lags</div>
+      <div class="value">53,313</div>
+      <div class="sub">374 inputs = 367 dynamic + 7 static</div>
+    </div>
+    <div class="tile">
+      <div class="label">LLSTM-lags</div>
+      <div class="value">52,417</div>
+      <div class="sub">367 inputs = 367 dynamic</div>
+    </div>
+    <div class="tile diff">
+      <div class="label">Difference</div>
+      <div class="value">+896</div>
+      <div class="sub">all in the LSTM input weights</div>
+    </div>
+  </div>
+
+  <div class="equation mono">
+    896 = <b>7</b> static inputs × 4 gates × 32 hidden units = <b>7</b> × 128
+  </div>
+
+  <h2>1. The input vectors</h2>
+  <p>Each target day <span class="mono">d</span> is a single step. The 367 dynamic features are the same in both
+    models. Only DLSTM appends the static attributes.</p>
+
+  <div class="model">
+    <div class="model-head"><strong>DLSTM</strong><span>one node per mini-catchment, shared weights</span></div>
+    <div class="chips">
+      <span class="chip"><i style="background:var(--rain)"></i>P(d)</span>
+      <span class="chip wide"><i style="background:var(--rain)"></i>P(d−1) … P(d−364) &nbsp;<b>364</b></span>
+      <span class="chip"><i style="background:var(--met)"></i>tavg(d)</span>
+      <span class="chip"><i style="background:var(--met)"></i>pet(d)</span>
+      <span class="chip static">area_km2</span>
+      <span class="chip static">elev_mean</span>
+      <span class="chip static">slope_mean</span>
+      <span class="chip static">longest_flowpath_km</span>
+      <span class="chip static">drainage_density</span>
+      <span class="chip static">relative_travel_time</span>
+      <span class="chip static">curve_number</span>
+      <span class="count">= 374</span>
+    </div>
+  </div>
+
+  <div class="model">
+    <div class="model-head"><strong>LLSTM</strong><span>one node: the whole gauge watershed</span></div>
+    <div class="chips">
+      <span class="chip"><i style="background:var(--rain)"></i>P(d)</span>
+      <span class="chip wide"><i style="background:var(--rain)"></i>P(d−1) … P(d−364) &nbsp;<b>364</b></span>
+      <span class="chip"><i style="background:var(--met)"></i>tavg(d)</span>
+      <span class="chip"><i style="background:var(--met)"></i>pet(d)</span>
+      <span class="chip dropped">7 static attributes</span>
+      <span class="count">= 367</span>
+    </div>
+  </div>
+
+  <h2>2. Where the parameters sit</h2>
+  <div class="bars">
+    <div class="bar-row">
+      <span class="name">DLSTM</span>
+      <div class="bar" aria-label="DLSTM parameter composition">
+        <div style="width:87.63%;background:var(--rain)" title="rain inputs 46,720"></div>
+        <div style="width:0.48%;background:var(--met)" title="tavg, pet 256"></div>
+        <div style="width:1.68%;background:var(--accent)" title="static inputs 896"></div>
+        <div style="width:7.68%;background:var(--rec)" title="recurrent weights 4,096"></div>
+        <div style="width:0.48%;background:var(--bias)" title="LSTM biases 256"></div>
+        <div style="width:2.04%;background:var(--head)" title="head 1,089"></div>
+      </div>
+      <span class="total">53,313</span>
+    </div>
+    <div class="bar-row">
+      <span class="name">LLSTM</span>
+      <div class="bar" aria-label="LLSTM parameter composition">
+        <div style="width:87.63%;background:var(--rain)" title="rain inputs 46,720"></div>
+        <div style="width:0.48%;background:var(--met)" title="tavg, pet 256"></div>
+        <div style="width:7.68%;background:var(--rec)" title="recurrent weights 4,096"></div>
+        <div style="width:0.48%;background:var(--bias)" title="LSTM biases 256"></div>
+        <div style="width:2.04%;background:var(--head)" title="head 1,089"></div>
+      </div>
+      <span class="total">52,417</span>
+    </div>
+    <div class="legend">
+      <span><i style="background:var(--rain)"></i>rain inputs (365 × 128)</span>
+      <span><i style="background:var(--met)"></i>tavg, pet (2 × 128)</span>
+      <span><i style="background:var(--accent)"></i>static inputs (7 × 128)</span>
+      <span><i style="background:var(--rec)"></i>recurrent weights</span>
+      <span><i style="background:var(--bias)"></i>LSTM biases</span>
+      <span><i style="background:var(--head)"></i>head</span>
+    </div>
+  </div>
+  <p style="margin-top:12px;color:var(--muted)">Both bars use the same scale. The 365 rain columns make up about 88% of
+    either model, so the lags, not the static attributes, are what make these models large.</p>
+
+  <h2>3. Layer by layer</h2>
+  <p>With <span class="mono">H = 32</span> hidden units and <span class="mono">I</span> inputs, a PyTorch
+    <code>nn.LSTM</code> has <span class="mono">4H·I + 4H·H + 8H</span> parameters. The head adds
+    <span class="mono">(32·32 + 32) + (32 + 1)</span>.</p>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Tensor</th><th>Shape</th><th class="r">DLSTM</th><th class="r">LLSTM</th><th class="r">Δ</th></tr>
+      </thead>
+      <tbody>
+        <tr class="hl"><td><code>encoder.weight_ih_l0</code></td><td class="mono"><span class="shape">128 × I</span></td><td class="r">47,872</td><td class="r">46,976</td><td class="r d">+896</td></tr>
+        <tr><td><code>encoder.weight_hh_l0</code></td><td class="mono"><span class="shape">128 × 32</span></td><td class="r">4,096</td><td class="r">4,096</td><td class="r">0</td></tr>
+        <tr><td><code>encoder.bias_ih_l0</code></td><td class="mono"><span class="shape">128</span></td><td class="r">128</td><td class="r">128</td><td class="r">0</td></tr>
+        <tr><td><code>encoder.bias_hh_l0</code></td><td class="mono"><span class="shape">128</span></td><td class="r">128</td><td class="r">128</td><td class="r">0</td></tr>
+        <tr><td><code>contribution_head.0</code> (Linear)</td><td class="mono"><span class="shape">32 × 32 + 32</span></td><td class="r">1,056</td><td class="r">1,056</td><td class="r">0</td></tr>
+        <tr><td><code>contribution_head.2</code> (Linear)</td><td class="mono"><span class="shape">1 × 32 + 1</span></td><td class="r">33</td><td class="r">33</td><td class="r">0</td></tr>
+        <tr class="sum"><td>Total</td><td class="mono"><span class="shape">I = 374 / 367</span></td><td class="r">53,313</td><td class="r">52,417</td><td class="r">+896</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2>4. Why LLSTM leaves the static attributes out</h2>
+  <div class="why">
+    <div class="card">
+      <h3>DLSTM: the attributes tell the units apart</h3>
+      <p>One LSTM with one set of weights runs over every mini-catchment of the gauge, for example 22 for
+        <span class="mono">001-CDBNG</span>. The 7 attributes are scaled across those units, so each unit gets
+        different values. They let the shared weights respond differently to a steep, small mini-catchment and to a
+        flat, large one.</p>
+    </div>
+    <div class="card">
+      <h3>LLSTM: with one node they are all zero</h3>
+      <p>The lumped model has a single node. Scaling across one node subtracts that node's own value, so all 7
+        attributes become 0 and carry no information. The basin runner therefore turns them off for LLSTM
+        (<code>use_static_features = False</code>).</p>
+      <p>Keeping them would only add 896 weights that multiply zeros.</p>
+    </div>
+  </div>
+
+  <h2>5. Worth knowing</h2>
+  <ul class="notes">
+    <li><b>The count doesn't depend on how many mini-catchments a gauge has.</b> DLSTM shares its weights across units,
+      so a gauge with 22 units and one with 263 both have 53,313 parameters. The number of units changes memory and
+      run time, not the model size. The per-unit area factor <code>to_cms</code> is a buffer, not a parameter.</li>
+    <li><b>The gap is the same without lags.</b> In the plain <code>basin_runner</code> (3 dynamic inputs, a 365-day
+      sequence) LLSTM has 5,825 parameters and DLSTM 6,721. The difference is again 7 × 128 = 896.</li>
+    <li><b>Lags make the input layer large.</b> Going from 3 to 367 dynamic inputs adds 364 × 128 = 46,592 weights to
+      both models.</li>
+  </ul>
+
+  <p class="src">
+    Sources in this repo: <code>src/model/model.py</code> (<code>DiscretizedLSTM</code>, line 32 and the head on
+    lines 39–43) · <code>src/model/basin_runner.py</code> lines 93–94 (statics off for LLSTM) ·
+    <code>src/model/basin_runner_lags.py</code> lines 40–41 (one step, 364 rain lags) ·
+    <code>src/model/settings.py</code> lines 57–61 (the 7 static attributes) · checked against
+    <code>DLSTM-lags_001-CDBNG_S1_config.json</code> and <code>LLSTM-lags_001-CDBNG_S1_config.json</code> in
+    <code>outputs/04_krishna/models/</code>.
+  </p>
+
+</main>
+</body>
+</html>

@@ -158,3 +158,30 @@ def test_build_target_train_test_only():
     assert target.split_masks["train"].sum() == 25 - seq and not target.split_masks["test"].any()
     with pytest.raises(ValueError):
         build_target(data, Config(splits={"train": None, "test": None}, seq_length=seq, min_obs_per_split=10))
+
+
+def test_days_of_split_train_and_test_after_warmup():
+    from model.basin_runner import days_of_split, days_of_test
+    data = SimpleNamespace(n_days=12, split_of_day=np.array(["none"] * 2 + ["train"] * 6 + ["test"] * 4))
+    cfg = SimpleNamespace(warmup_days=4)
+    assert days_of_split(data, cfg, "train", "test").tolist() == list(range(4, 12))
+    assert days_of_test(data, cfg).tolist() == [8, 9, 10, 11]
+
+
+def test_write_predictions_original_record_and_dropped_outliers(tmp_path):
+    from model.basin_runner import write_predictions
+    dates = pd.date_range("2000-01-01", periods=6, freq="D")
+    split = np.array(["train"] * 4 + ["test"] * 2)
+    raw = SimpleNamespace(raw_observed_cms=np.array([1.0, 2.0, 99.0, np.nan, 3.0, 4.0]),
+                          raw_has_observation=np.array([True, True, True, False, True, True]))
+    treated = SimpleNamespace(dates=dates, split_of_day=split,
+                              raw_has_observation=np.array([True, True, False, False, True, True]))
+    predictions = {2: np.arange(6.0) + 20, 1: np.arange(6.0) + 10}
+    path = tmp_path / "predictions" / "LLSTM_X.csv"
+    write_predictions(path, treated, raw, predictions, np.array([1, 2, 3, 4, 5]))
+    frame = pd.read_csv(path)
+    assert frame.columns.tolist() == ["date", "split", "observed", "outlier_dropped", "s1", "s2"]
+    assert frame["date"].tolist()[0] == "2000-01-02" and frame["split"].tolist() == ["train"] * 3 + ["test"] * 2
+    assert frame["observed"].tolist()[:2] == [2.0, 99.0] and pd.isna(frame.loc[2, "observed"])   # original record
+    assert frame["outlier_dropped"].tolist() == [False, True, False, False, False]
+    assert frame["s1"].tolist() == [11.0, 12.0, 13.0, 14.0, 15.0]

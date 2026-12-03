@@ -5,7 +5,12 @@
 Data come from the pyhydro basin folder `outputs/<basin>_<name>/`. `unit_level` picks the model's nodes:
 "mini" (discretized: the gauge's mini-catchments) or "gauge" (lumped: the gauge's watershed as one node).
 Splits follow hydrological years (1 Jun - 31 May). Each target day d is predicted from the forcing of the
-previous `seq_length` days, d - 365 .. d - 1 (discharge on the day after the last input day).
+`seq_length` days ending on d itself, d - 364 .. d (same-day forcing included, as in NeuralHydrology).
+
+The defaults follow Kratzert et al. (2019, HESS 23, 5089-5110) and their ealstm code: one LSTM layer of 256 cells,
+365-day windows, batch 256, forget-gate bias 5, gradient clip 1, Adam (no weight decay) with the learning rate
+1e-3 -> 5e-4 (epoch 11) -> 1e-4 (epoch 26), and an NSE loss (MSE on discharge standardised by the training record).
+Inputs: daily prcp, tmax, tmin.
 """
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,9 +26,10 @@ class Config:
     unit_level: str = "mini"                # "mini": discretized, one node per mini | "gauge": lumped, one node
     model_name: str = "DLSTM"               # file prefix of the saved outputs: "DLSTM" | "LLSTM"
     random_seed: int = 42
-    # "mae" | "mse" | "sqrt_mse" | "nse" (1 - NSE, training-record variance): trains the weights
-    loss_function: str = "mae"
-    # validation score that picks the best epoch and drives early stopping / LR reduction (higher is better):
+    # trains the weights: "nse" (MSE / training-record variance = MSE on standardised Q, Kratzert) | "mse" (m3/s)
+    # | "mae" (m3/s) | "sqrt_mse"
+    loss_function: str = "nse"
+    # validation score that picks the best epoch and drives early stopping in fit() (higher is better):
     # "nse" | "kge" | "log_nse" (low flows) | "sqrt_nse" (between the two)
     checkpoint_metric: str = "nse"
     outputs_dir: Path = OUTPUTS_DIR         # where the pyhydro basin folders are
@@ -37,17 +43,16 @@ class Config:
         "test":  ("2016-06-01", "2025-12-31"),
     })
     min_obs_per_split: int = 1000           # a gauge with fewer observed days in any split is skipped
-    # the splits that minimum applies to; the basin runner checks ["train"] only, so test is never inspected
+    # the splits that minimum applies to; the local runner checks ["train"] only, so test is never inspected
     min_obs_splits: list = field(default_factory=lambda: ["train", "val", "test"])
     wet_season_months: list = field(default_factory=lambda: [6, 7, 8, 9, 10, 11])   # wet / dry metrics
 
-    # --- dynamic features (columns of forcings/<id>.csv): forcing only, no calendar inputs ---
-    dynamic_feature_names: list = field(default_factory=lambda: ["prcp(mm/day)", "tavg(C)", "pet(mm/day)"])
-    seq_length: int = 365                   # input window: forcing of days d-365 .. d-1 -> discharge on day d
-    include_target_day: bool = False        # True: the window ends on day d itself (d-L+1 .. d)
-    lag_days: list = field(default_factory=list)                # optional rain lags (k days ago); [] = none
-    lagged_columns: list = field(default_factory=lambda: ["prcp(mm/day)"])
-    rolling_mean_days: list = field(default_factory=list)       # optional means over the last k days; [] = none
+    # --- dynamic features (columns of forcings/<id>.csv): forcing only, no calendar inputs, no lags ---
+    dynamic_feature_names: list = field(default_factory=lambda: ["prcp(mm/day)", "tmax(C)", "tmin(C)"])
+    seq_length: int = 365                   # input window: forcing of days d-364 .. d -> discharge on day d
+    # optional antecedent precipitation indices API(d) = P(d) + k API(d-1) of api_columns, one per k; [] = none
+    api_k: list = field(default_factory=list)
+    api_columns: list = field(default_factory=lambda: ["prcp(mm/day)"])
 
     # --- static features (one value per node) ---
     use_static_features: bool = True    # False: the LSTM sees dynamic inputs only
@@ -63,21 +68,24 @@ class Config:
     # --- aggregation and model ---
     gauge_aggregation: str = "area_weighted"   # "sum": q_i in m3/s | "area_weighted": q_i in mm/day
     scale_inputs: bool = True                  # StandardScaler on the inputs; target stays in m3/s
-    hidden_size: int = 32
-    head_sizes: list = field(default_factory=lambda: [32])   # ReLU layers after the LSTM; [] = one Linear
-    dropout: float = 0.3
-    initial_forget_bias: float = 3.0           # LSTM forget-gate bias at init; 0 = PyTorch default
+    hidden_size: int = 64                     # neurons per LSTM layer (Kratzert: 256)
+    num_layers: int = 1                        # stacked LSTM layers
+    head_sizes: list = field(default_factory=list)   # ReLU layers after the LSTM; [] = one Linear (Kratzert)
+    dropout: float = 0.3                       # on the last LSTM output, and between LSTM layers if num_layers > 1
+    initial_forget_bias: float = 5.0           # LSTM forget-gate bias at init (Kratzert's code); 0 = PyTorch default
     output_activation: str = "exp"             # "exp": no ceiling on peaks | "softplus": ablation
 
     # --- training ---
-    learning_rate: float = 5e-4
-    weight_decay: float = 1e-3          # AdamW
-    max_epochs: int = 10
+    # learning rate from each (1-based) epoch on: 1e-3, 5e-4 from epoch 11, 1e-4 from epoch 26 (Kratzert's code)
+    lr_schedule: dict = field(default_factory=lambda: {1: 1e-3, 11: 5e-4, 26: 1e-4})
+    weight_decay: float = 0.0           # AdamW; 0 = plain Adam, as Kratzert
+    max_epochs: int = 100
     batch_size: int = 256               # target days (365-day windows) per optimiser step
-    early_stop_patience: int = 50
-    lr_reduce_factor: float = 0.5       # ReduceLROnPlateau multiplier
-    lr_reduce_patience: int = 25        # epochs without improvement before the LR drop
+    early_stop_patience: int = 30       # notebooks' fit() only (validation-driven)
     gradient_clip_norm: float = 1.0
+    # fixed-epoch runners (local, regional): training NSE every N epochs and after the last; 0 = last only.
+    # Monitoring only: it never changes the trained weights
+    train_eval_every: int = 5
     save_outputs: bool = True
 
     # --- upper-outlier threshold and action ---
@@ -97,6 +105,8 @@ class Config:
     def __post_init__(self):
         self.outputs_dir = Path(self.outputs_dir)
         assert self.unit_level in ("mini", "gauge"), f"unit_level must be 'mini' or 'gauge', got {self.unit_level!r}"
+        self.lr_schedule = {int(epoch): float(lr) for epoch, lr in self.lr_schedule.items()}
+        assert 1 in self.lr_schedule, "lr_schedule needs a learning rate for epoch 1"
 
     @property
     def basin_dir(self) -> Path:
@@ -107,8 +117,8 @@ class Config:
 
     @property
     def warmup_days(self) -> int:
-        """Days at the start of the record that only feed inputs: a scored day needs its full window and lags."""
-        return self.seq_length + max(self.lag_days + self.rolling_mean_days, default=0) - self.include_target_day
+        """Days at the start of the record that only feed inputs: a scored day needs its full window."""
+        return self.seq_length - 1
 
     @property
     def save_dir(self) -> Path:

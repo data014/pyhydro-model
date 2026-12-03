@@ -1,17 +1,18 @@
 """The discretized LSTM: one shared LSTM over every unit, summed at the gauge. No messages between units.
 
-Sequence-to-one: for a target day d each unit's input is its forcing of days d-L .. d-1 (L = seq_length = 365).
+Sequence-to-one: for a target day d each unit's input is its forcing of days d-L+1 .. d (L = seq_length = 365).
 
-    [dynamic_i(d-L .. d-1), static_i] -> LSTM -> h_i (last step) -> head -> z_i -> q_i(d) = exp(z_i) >= 0
+    [dynamic_i(d-L+1 .. d), static_i] -> LSTM -> h_i (last step) -> head -> z_i -> q_i(d) = exp(z_i) >= 0
     Q_gauge(d) = sum_i q_i(d) * to_cms_i
 
-Every (unit, target day) is one sequence of the LSTM's batch, one set of weights. The head is two
-Linear layers by default (`head_sizes=[32]`: Linear 32->32, ReLU, Linear 32->1). It is a memoryless
-per-day map, so it stays narrow; `[]` makes it one Linear layer.
+Every (unit, target day) is one sequence of the LSTM's batch, one set of weights. The LSTM stacks
+`num_layers` layers of `hidden_size` units (default 1 x 256, as Kratzert), with `dropout` between them. The head is one
+Linear layer by default (`head_sizes=[]`, as in Kratzert et al.); e.g. `[32]` inserts Linear H->32, ReLU.
 The output is `exp`, not softplus, because `h` is bounded to (-1, 1) by tanh: a linear head over it
 is bounded too and would cap the flood peaks. `z` is clamped at 10 only so a bad early step cannot
 overflow. `output_activation="softplus"` is kept as an ablation.
-The forget-gate bias starts at `initial_forget_bias` (3 -> f = 0.95, memory half-life ~14 days).
+The forget-gate bias starts at `initial_forget_bias` (default 5 as in Kratzert's code -> f = 0.993,
+memory half-life ~100 days; 3 -> f = 0.95, ~14 days).
 """
 import numpy as np
 import torch
@@ -24,17 +25,19 @@ class DiscretizedLSTM(nn.Module):
 
     def __init__(self, n_dynamic, n_static, hidden_size, head_sizes, dropout,
                  gauge_aggregation, unit_area_km2, catchment_area_km2, initial_forget_bias=0.0,
-                 output_activation="exp"):
+                 output_activation="exp", num_layers=1):
         super().__init__()
         if output_activation not in ("exp", "softplus"):
             raise ValueError(f"unknown output_activation {output_activation!r}")
         self.output_activation = output_activation
-        self.encoder = nn.LSTM(n_dynamic + n_static, hidden_size, batch_first=True)
+        self.encoder = nn.LSTM(n_dynamic + n_static, hidden_size, num_layers=num_layers,
+                               dropout=dropout if num_layers > 1 else 0.0, batch_first=True)
         if initial_forget_bias:
-            # gate order is (i, f, g, o) and the two biases add: put it all in bias_hh
+            # gate order is (i, f, g, o) and the two biases add: put it all in bias_hh, in every layer
             with torch.no_grad():
-                self.encoder.bias_ih_l0[hidden_size:2 * hidden_size].zero_()
-                self.encoder.bias_hh_l0[hidden_size:2 * hidden_size].fill_(initial_forget_bias)
+                for k in range(num_layers):
+                    getattr(self.encoder, f"bias_ih_l{k}")[hidden_size:2 * hidden_size].zero_()
+                    getattr(self.encoder, f"bias_hh_l{k}")[hidden_size:2 * hidden_size].fill_(initial_forget_bias)
         self.dropout = nn.Dropout(dropout)
         layers, width = [], hidden_size
         for size in head_sizes:
@@ -78,7 +81,7 @@ def build_model(inputs, data, target, cfg):
     np.random.seed(cfg.random_seed)
     model = DiscretizedLSTM(
         n_dynamic=inputs.dynamic_tensor.shape[-1], n_static=inputs.static_tensor.shape[-1],
-        hidden_size=cfg.hidden_size, head_sizes=cfg.head_sizes, dropout=cfg.dropout,
+        hidden_size=cfg.hidden_size, num_layers=cfg.num_layers, head_sizes=cfg.head_sizes, dropout=cfg.dropout,
         gauge_aggregation=cfg.gauge_aggregation, initial_forget_bias=cfg.initial_forget_bias,
         output_activation=cfg.output_activation,
         unit_area_km2=data.unit_area_km2, catchment_area_km2=data.catchment_area_km2)

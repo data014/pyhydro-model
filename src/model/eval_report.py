@@ -1,8 +1,17 @@
-"""Test-period scores, workbooks and plots shared by the basin runners and the regional LSTM.
+"""Metrics tables and plots shared by the basin runners and the regional LSTM.
 
-Tables have one row per gauge (`Gauge_ID`) and, per metric, a column per seed (`<metric>_s<i>`) and one for the
-seed ensemble, the mean of the seeds' predictions (`<metric>_ens`). Every plot function returns a figure;
-`save_figure` writes and closes it.
+After training, the final weights predict the train and test days once. Each gauge is scored per seed and for the
+seed ensemble (the mean of the seeds' predictions) with three metrics: nse, mae (m3/s) and pbias (%). FHV / FLV
+are the nse and mae on the test days' high flows (observed >= the gauge's training 98th percentile) and low flows
+(observed <= its training 30th percentile). train_hnse is the 1-based epoch with the highest training NSE.
+
+Two files per model, one row per gauge (column order: SEED_METRICS x seeds, ENS_COLUMNS):
+
+    <label>_metrics_seeds.xlsx    Gauge_ID, name, area_km2, <split>_<metric>_s<i> ..., train_hnse_s<i>
+    <label>_metrics_ens.xlsx      Gauge_ID, name, area_km2, <split>_<metric>_ens ...
+
+docs/metrics_interpretation.md explains how to read them. Every plot function returns a figure; `save_figure`
+writes and closes it.
 """
 import os
 import re
@@ -11,38 +20,96 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .metrics import score
+from .metrics import nse
 
 PLOT_DPI = 150
-METRIC_COLUMN = re.compile(r"_(s\d+|ens)$")
+ID_COLUMNS = ["Gauge_ID", "name", "area_km2"]
+SEED_METRICS = ["train_nse", "train_mae", "train_pbias",
+                "test_nse", "test_mae", "test_pbias",
+                "test_fhv_nse", "test_fhv_mae", "test_flv_nse", "test_flv_mae",
+                "train_hnse"]
+ENS_COLUMNS = ["train_nse_ens", "train_mae_ens", "train_pbias_ens",
+               "test_nse_ens", "test_mae_ens", "test_pbias_ens",
+               "test_fhv_nse_ens", "test_fhv_mae_ens", "test_flv_nse_ens", "test_flv_mae_ens"]
 
 
-def split_scores(observed, simulated, metrics) -> dict:
-    """The `metrics` of `metrics.score` on these days, as floats.
+# ----------------------------------------------------------------------------------------------------------
+# scores
+# ----------------------------------------------------------------------------------------------------------
+
+def scores(observed, simulated, names=("nse", "mae", "pbias")) -> dict:
+    """nse, mae (m3/s) and pbias (%, < 0: volume under-predicted) on these days.
     All NaN with fewer than 2 days or a constant observed record."""
     observed, simulated = np.asarray(observed, float), np.asarray(simulated, float)
     if len(observed) < 2 or not observed.std() > 0:
-        return dict.fromkeys(metrics, np.nan)
-    scores = score(observed, simulated)
-    return {m: float(scores[m]) for m in metrics}
+        return dict.fromkeys(names, np.nan)
+    values = {"nse": nse(observed, simulated),
+              "mae": np.abs(simulated - observed).mean(),
+              "pbias": 100 * (simulated.sum() - observed.sum()) / observed.sum() if observed.sum() else np.nan}
+    return {n: float(values[n]) for n in names}
 
 
-def seed_columns(table, metric):
-    return [c for c in table.columns if re.fullmatch(rf"{metric}_s\d+", c)]
+def flow_thresholds(observed, train_mask, low_percentile, high_percentile) -> tuple[float, float]:
+    """(low, high): percentiles of the gauge's observed training flows; NaN when it has none."""
+    train = np.asarray(observed, float)[np.asarray(train_mask, bool)]
+    train = train[np.isfinite(train)]
+    if not len(train):
+        return np.nan, np.nan
+    low, high = np.percentile(train, [low_percentile, high_percentile])
+    return float(low), float(high)
 
 
-def summary_table(table) -> pd.DataFrame:
-    """Median, mean, quartiles and range over gauges of every <metric>_s<i> / <metric>_ens column."""
-    rows = []
-    for column in [c for c in table.columns if METRIC_COLUMN.search(c)]:
-        values = table[column].dropna()
-        rows.append({"column": column, "n_gauges": len(values), "median": values.median(), "mean": values.mean(),
-                     "q25": values.quantile(0.25), "q75": values.quantile(0.75),
-                     "min": values.min(), "max": values.max()})
-    return pd.DataFrame(rows).round(3)
+def _split_columns(row, suffix, observed, masks, predicted, low, high):
+    for split in ("train", "test"):
+        m = masks[split]
+        row.update({f"{split}_{k}_{suffix}": v for k, v in scores(observed[m], predicted[m]).items()})
+    with np.errstate(invalid="ignore"):
+        bands = {"fhv": masks["test"] & (observed >= high), "flv": masks["test"] & (observed <= low)}
+    for band, m in bands.items():
+        row.update({f"test_{band}_{k}_{suffix}": v
+                    for k, v in scores(observed[m], predicted[m], ("nse", "mae")).items()})
 
 
-def write_workbook(path, sheets):
+def gauge_row(observed, masks, predictions, hnse, low, high) -> tuple[dict, np.ndarray | None]:
+    """Every metric column of one gauge, and its seed-ensemble prediction (None without predictions).
+
+    observed [T]; masks {"train": [T] bool, "test": [T] bool} (observed days of each split);
+    predictions {seed position (1-based): [T]}; hnse {seed position: best epoch}; low / high flow thresholds."""
+    observed = np.asarray(observed, float)
+    row = {}
+    for i, predicted in predictions.items():
+        _split_columns(row, f"s{i}", observed, masks, predicted, low, high)
+        row[f"train_hnse_s{i}"] = hnse.get(i, np.nan)
+    if not predictions:
+        return row, None
+    ensemble = np.mean(list(predictions.values()), axis=0)
+    _split_columns(row, "ens", observed, masks, ensemble, low, high)
+    return row, ensemble
+
+
+def per_seed_columns(n_seeds) -> list:
+    return [f"{m}_s{i}" for m in SEED_METRICS for i in range(1, n_seeds + 1)]
+
+
+def metrics_table(gauge_ids, names, areas, rows, n_seeds) -> pd.DataFrame:
+    """One row per gauge with every column of both files; a skipped gauge or failed seed stays NaN.
+    `rows` maps gauge id -> gauge_row(...)[0]."""
+    columns = per_seed_columns(n_seeds) + ENS_COLUMNS
+    table = pd.DataFrame([{"Gauge_ID": g, **rows.get(g, {})} for g in gauge_ids], columns=["Gauge_ID", *columns])
+    table[columns] = table[columns].astype(float)
+    for column in seed_columns(table, "train_hnse"):
+        table[column] = table[column].astype("Int64")
+    table.insert(1, "name", table["Gauge_ID"].map(names))
+    table.insert(2, "area_km2", table["Gauge_ID"].map(areas))
+    return table
+
+
+def seed_columns(table, prefix) -> list:
+    """The per-seed columns <prefix>_s1, <prefix>_s2, ... of `table`."""
+    return [c for c in table.columns if re.fullmatch(rf"{prefix}_s\d+", c)]
+
+
+def _write_xlsx(path, sheets):
     """Write {sheet: DataFrame} to a temporary file, then move it over `path` (a crash never leaves half a file)."""
     path = Path(path)
     partial = path.with_name(path.stem + ".partial.xlsx")
@@ -51,6 +118,34 @@ def write_workbook(path, sheets):
             frame.to_excel(writer, sheet_name=name, index=False)
     os.replace(partial, path)
 
+
+def write_metrics(seeds_path, ens_path, table, n_seeds, errors=()):
+    """Split `metrics_table` into the per-seed file (+ an errors sheet if anything failed) and the ensemble file."""
+    seeds = {"metrics": table[ID_COLUMNS + per_seed_columns(n_seeds)]}
+    if errors:
+        seeds["errors"] = pd.DataFrame(errors)
+    _write_xlsx(seeds_path, seeds)
+    _write_xlsx(ens_path, {"metrics": table[ID_COLUMNS + ENS_COLUMNS]})
+
+
+def read_ens(path):
+    """An ensemble metrics file, or None if missing or from before this layout."""
+    try:
+        table = pd.read_excel(path, sheet_name="metrics", dtype={"Gauge_ID": str})
+    except (FileNotFoundError, ValueError):
+        return None
+    return table if "test_nse_ens" in table.columns else None
+
+
+def median_line(table) -> str:
+    """'train nse 0.81 mae 12.3 pbias -2.1 | test ...': medians over gauges of the ensemble scores."""
+    return " | ".join(f"{split} " + " ".join(f"{m} {table[f'{split}_{m}_ens'].median():.3f}"
+                                            for m in ("nse", "mae", "pbias")) for split in ("train", "test"))
+
+
+# ----------------------------------------------------------------------------------------------------------
+# plots
+# ----------------------------------------------------------------------------------------------------------
 
 def save_figure(make, path):
     """Build a figure with `make()`, save it to `path` and close it; a failed plot is reported, never raised."""
@@ -68,33 +163,23 @@ def _clean(ax):
     ax.spines[["top", "right"]].set_visible(False)
 
 
-# ----------------------------------------------------------------------------------------------------------
-# plots
-# ----------------------------------------------------------------------------------------------------------
-
-def plot_test_metrics_per_gauge(table, names, title=None):
-    """Per gauge, sorted by ensemble test NSE: (a) NSE bars with per-seed dots (and ensemble KGE if the table
-    has it), (b) ensemble PBIAS."""
+def plot_test_metrics_per_gauge(table, names, title="Test NSE per gauge"):
+    """Per gauge, sorted by ensemble test NSE: (a) NSE bars (ensemble) with single-seed dots, (b) ensemble PBIAS."""
     import matplotlib.pyplot as plt
-    has_kge = "KGE_ens" in table.columns
-    rows = table.dropna(subset=["NSE_ens"]).sort_values("NSE_ens")
+    rows = table.dropna(subset=["test_nse_ens"]).sort_values("test_nse_ens")
     y = np.arange(len(rows))
     fig, (ax, ax_bias) = plt.subplots(1, 2, figsize=(12, 0.32 * len(rows) + 1.8), sharey=True,
                                       gridspec_kw={"width_ratios": [2, 1]})
-    ax.barh(y, rows["NSE_ens"].clip(lower=-1), color=np.where(rows["NSE_ens"] >= 0.5, "#3977A8", "#C8553D"),
-            alpha=0.8, label="NSE, seed ensemble")
-    for column in seed_columns(rows, "NSE"):
+    ax.barh(y, rows["test_nse_ens"].clip(lower=-1),
+            color=np.where(rows["test_nse_ens"] >= 0.5, "#3977A8", "#C8553D"), alpha=0.8, label="seed ensemble")
+    for column in seed_columns(rows, "test_nse"):
         ax.scatter(rows[column].clip(lower=-1), y, s=10, color="black", zorder=3)
-    ax.scatter([], [], s=10, color="black", label="NSE, single seeds")
-    if has_kge:
-        ax.scatter(rows["KGE_ens"].clip(lower=-1), y, s=22, marker="D", facecolor="none", edgecolor="#E59A42",
-                   zorder=4, label="KGE, seed ensemble")
+    ax.scatter([], [], s=10, color="black", label="single seeds")
     ax.set_yticks(y, [f"{c}  {names.get(c, '')}"[:40] for c in rows["Gauge_ID"]], fontsize=7)
     ax.axvline(0.5, color="grey", ls="--", lw=0.8)
-    ax.set(xlabel=f"test NSE{' / KGE' if has_kge else ''} (clipped at -1)",
-           title=title or f"Test NSE{' and KGE' if has_kge else ''} per gauge")
+    ax.set(xlabel="test NSE (clipped at -1; dashed line = 0.5)", title=title)
     ax.legend(loc="lower right", frameon=False, fontsize=7)
-    bias = rows["PBIAS_pct_ens"]
+    bias = rows["test_pbias_ens"]
     ax_bias.barh(y, bias, color=np.where(bias < 0, "#C8553D", "#3977A8"), alpha=0.8)
     ax_bias.axvline(0, color="black", lw=0.8)
     ax_bias.set(xlabel="test PBIAS (%)  (< 0: volume under-predicted)", title="Test volume bias (ensemble)")
@@ -109,7 +194,7 @@ def plot_nse_map(basin_dir, table, title="Test NSE per gauge watershed"):
     import geopandas as gpd
     import matplotlib.pyplot as plt
     gpkg = Path(basin_dir) / "basin.gpkg"
-    nse_of = table.set_index("Gauge_ID")["NSE_ens"]
+    nse_of = table.set_index("Gauge_ID")["test_nse_ens"]
     sheds = gpd.read_file(gpkg, layer="gauge_watersheds").to_crs("EPSG:4326")
     sheds = sheds[sheds["station_code"].isin(nse_of.dropna().index)].copy()
     sheds["NSE"] = sheds["station_code"].map(nse_of).clip(lower=0)
@@ -130,13 +215,12 @@ def plot_nse_map(basin_dir, table, title="Test NSE per gauge watershed"):
     return fig
 
 
-def plot_train_vs_test_nse(test_table, train_table, label):
-    """Per gauge: mean final-epoch train NSE over seeds (x) vs ensemble test NSE (y), with a 1:1 line.
+def plot_train_vs_test_nse(table, label):
+    """Per gauge: ensemble train NSE (x) vs ensemble test NSE (y), with a 1:1 line.
     Far below the line: the gauge does not carry its training skill into the test years."""
     import matplotlib.pyplot as plt
-    train_nse = train_table.set_index("Gauge_ID")[seed_columns(train_table, "NSE")].mean(axis=1)
-    rows = test_table.assign(train_nse=test_table["Gauge_ID"].map(train_nse)).dropna(subset=["train_nse", "NSE_ens"])
-    x, y = rows["train_nse"].clip(lower=-1), rows["NSE_ens"].clip(lower=-1)
+    rows = table.dropna(subset=["train_nse_ens", "test_nse_ens"])
+    x, y = rows["train_nse_ens"].clip(lower=-1), rows["test_nse_ens"].clip(lower=-1)
     low = min(0.0, x.min(), y.min()) if len(rows) else 0.0
     fig, ax = plt.subplots(figsize=(6.5, 6))
     ax.plot([low, 1], [low, 1], color="black", lw=1, ls="--")
@@ -144,9 +228,9 @@ def plot_train_vs_test_nse(test_table, train_table, label):
     for code, a, b in zip(rows["Gauge_ID"], x, y):
         ax.annotate(code, (a, b), fontsize=6, xytext=(3, 2), textcoords="offset points")
     drop = (x - y).median() if len(rows) else np.nan
-    ax.set(xlim=(low, 1), ylim=(low, 1), aspect="equal", xlabel="train NSE, mean over seeds (final epoch)",
-           ylabel="test NSE, seed ensemble", title=f"{label}: train vs test NSE (median drop {drop:.2f}, "
-                                                   f"n={len(rows)})")
+    ax.set(xlim=(low, 1), ylim=(low, 1), aspect="equal", xlabel="train NSE (seed ensemble)",
+           ylabel="test NSE (seed ensemble)", title=f"{label}: train vs test NSE (median drop {drop:.2f}, "
+                                                    f"n={len(rows)})")
     ax.grid(alpha=0.3)
     _clean(ax)
     fig.tight_layout()
@@ -154,17 +238,16 @@ def plot_train_vs_test_nse(test_table, train_table, label):
 
 
 def plot_test_nse_cdf(tables):
-    """CDF over gauges of the ensemble test NSE, one line per {label: test table}."""
+    """CDF over gauges of the ensemble test NSE, one line per {label: table}."""
     import matplotlib.pyplot as plt
     fig, ax = plt.subplots(figsize=(7, 4.5))
     for label, table in tables.items():
-        x = np.sort(table["NSE_ens"].dropna().clip(lower=-1).to_numpy())
+        x = np.sort(table["test_nse_ens"].dropna().clip(lower=-1).to_numpy())
         if len(x):
             ax.step(x, np.arange(1, len(x) + 1) / len(x), where="post", lw=1.8,
                     label=f"{label}: median {np.median(x):.2f} (n={len(x)})")
     ax.set(xlabel="test NSE, seed ensemble (clipped at -1)", ylabel="fraction of gauges", xlim=(-0.2, 1),
-           ylim=(0, 1.02),
-           title="CDF of per-gauge test NSE")
+           ylim=(0, 1.02), title="CDF of per-gauge test NSE (further right = better)")
     ax.grid(alpha=0.3)
     ax.legend(frameon=False, fontsize=8, loc="upper left")
     _clean(ax)

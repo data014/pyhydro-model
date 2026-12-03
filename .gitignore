@@ -13,3 +13,4 @@ outputs_90m
 outputs_parts
 notebooks.bak
 venv_pyhydro/
+docs/presentation/*

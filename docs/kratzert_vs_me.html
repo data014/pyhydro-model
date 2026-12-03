@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kratzert's EA-LSTM vs the pyhydro LLSTM / DLSTM</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --card: #ffffff; --ink: #1d1f21; --muted: #5d6368; --line: #d9dbd6;
+    --common: #eef0ec; --l: #0f766e; --l-bg: #e6f4f2; --d: #b45309; --d-bg: #fdf1e3;
+    --k: #1d4ed8; --k-bg: #e8eefc; --code: #eceee9;
+    --ok: #15803d; --ok-bg: #e7f5ec; --mid: #a16207; --mid-bg: #fbf3dc; --bad: #b91c1c; --bad-bg: #fbe9e9;
+    --c1: #0f766e; --c2: #1d4ed8; --c3: #b45309; --c4: #be185d;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16181a; --card: #1f2224; --ink: #e8e9e6; --muted: #a3a9ae; --line: #383c3f;
+      --common: #262a2c; --l: #4fd1c5; --l-bg: #163230; --d: #f6ad55; --d-bg: #3a2a15;
+      --k: #93b4fd; --k-bg: #1c2742; --code: #2c3033;
+      --ok: #6ee7a0; --ok-bg: #173323; --mid: #facc6b; --mid-bg: #382d12; --bad: #fca5a5; --bad-bg: #3d1d1d;
+      --c1: #4fd1c5; --c2: #93b4fd; --c3: #f6ad55; --c4: #f9a8d4;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px 16px 48px; background: var(--bg); color: var(--ink);
+         font: 15px/1.55 system-ui, "Segoe UI", Arial, sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; }
+  h1 { margin: 0 0 4px; font-size: 26px; }
+  h2 { font-size: 19px; margin: 0 0 8px; }
+  h3 { font-size: 15px; margin: 0 0 6px; }
+  p { margin: 6px 0; }
+  .sub { color: var(--muted); }
+  code, .shape, .eq { font-family: Consolas, "Cascadia Mono", monospace; font-size: 13px; }
+  code { background: var(--code); padding: 1px 4px; border-radius: 3px; }
+  .common { background: var(--common); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; }
+  .section-gap { margin-top: 26px; }
+  .verdict { background: var(--card); border: 1px solid var(--line); border-left: 6px solid var(--mid);
+             border-radius: 8px; padding: 14px 16px; margin-top: 16px; }
+  .verdict h2 { color: var(--mid); }
+  .trio { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-top: 12px; }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 12px; }
+  .box { background: var(--card); border: 1px solid var(--line); border-top: 4px solid; border-radius: 8px;
+         padding: 12px 14px; min-width: 0; }
+  .box.k { border-top-color: var(--k); } .box.l { border-top-color: var(--l); } .box.d { border-top-color: var(--d); }
+  .tag { font-size: 12px; font-weight: 700; padding: 1px 7px; border-radius: 10px; margin-right: 6px; }
+  .k .tag { background: var(--k-bg); color: var(--k); }
+  .l .tag { background: var(--l-bg); color: var(--l); }
+  .d .tag { background: var(--d-bg); color: var(--d); }
+  .shape { display: block; background: var(--code); border-radius: 5px; padding: 7px 9px; margin: 7px 0 0;
+           overflow-x: auto; white-space: pre; }
+  .eq { background: var(--card); border: 1px solid var(--line); border-radius: 5px; padding: 8px 10px; margin-top: 8px;
+        overflow-x: auto; white-space: pre; }
+  /* block diagram */
+  .stack { display: flex; flex-direction: column; align-items: stretch; gap: 0; margin-top: 10px; }
+  .blk { border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; font-size: 13.5px; background: var(--card);
+         text-align: center; }
+  .blk small { display: block; color: var(--muted); font-size: 12px; font-family: Consolas, "Cascadia Mono", monospace; }
+  .blk.in { background: var(--code); }
+  .k .blk.core { background: var(--k-bg); border-color: var(--k); }
+  .l .blk.core { background: var(--l-bg); border-color: var(--l); }
+  .d .blk.core { background: var(--d-bg); border-color: var(--d); }
+  .blk.out { font-weight: 700; }
+  .down { text-align: center; color: var(--muted); line-height: 1; font-size: 18px; padding: 2px 0; }
+  .side { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .note { font-size: 13px; color: var(--muted); margin-top: 8px; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; background: var(--card); }
+  .scroll { overflow-x: auto; margin-top: 8px; }
+  th, td { border: 1px solid var(--line); padding: 6px 9px; text-align: left; vertical-align: top; }
+  th { background: var(--code); }
+  td.ok { background: var(--ok-bg); color: var(--ok); font-weight: 700; white-space: nowrap; }
+  td.mid { background: var(--mid-bg); color: var(--mid); font-weight: 700; }
+  td.bad { background: var(--bad-bg); color: var(--bad); font-weight: 700; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  ul, ol { margin: 6px 0; padding-left: 22px; }
+  li { margin: 3px 0; }
+  .callout { border-left: 3px solid var(--k); background: var(--k-bg); border-radius: 4px; padding: 8px 11px; margin-top: 10px; }
+  .warn { border-left: 3px solid var(--mid); background: var(--mid-bg); border-radius: 4px; padding: 8px 11px; margin-top: 10px; }
+  .fn { font-size: 12.5px; color: var(--muted); margin-top: 6px; }
+  svg text { fill: var(--muted); font: 12px system-ui, "Segoe UI", Arial, sans-serif; }
+  svg .axis { stroke: var(--line); }
+  svg .win { fill: var(--code); }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; margin-top: 4px; }
+  .legend span::before { content: ""; display: inline-block; width: 16px; height: 3px; margin-right: 6px;
+                         vertical-align: middle; background: currentColor; }
+  @media (max-width: 860px) { .trio, .pair { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+
+<h1>Kratzert's EA-LSTM vs the pyhydro LLSTM / DLSTM</h1>
+<p class="sub">Reference: Kratzert, Klotz, Shalev, Klambauer, Hochreiter &amp; Nearing (2019), <i>Towards learning universal,
+regional, and local hydrological behaviors via machine learning applied to large-sample datasets</i>, HESS 23, 5089–5110
+(arXiv 1907.08456). pyhydro values are from <code>src/model/settings.py</code>, <code>model.py</code>,
+<code>basin_runner.py</code> and <code>regional.py</code> as they are now.</p>
+
+<!-- 1. VERDICT -->
+<div class="verdict">
+  <h2>1 · Does the new setup match Kratzert? Partly.</h2>
+  <p><b>What matches:</b> 256 hidden units, sequence-to-one prediction from a long daily window, the last hidden
+  state → dropout → one Linear layer, statics concatenated to every time step (his plain "LSTM with static inputs"),
+  gradient clipping, a seed ensemble and the NSE* loss in the regional model.</p>
+  <p><b>What does not:</b> the <b>depth</b>. Kratzert's grid search (paper, App. B) tried 1 and 2 stacked layers and
+  picked <b>1</b>. A 2 × 256 LSTM is not his model. It has 2.7× the parameters of his network (0.79 M vs 0.30 M).</p>
+  <p><b>The differences that matter more than depth</b> are the amount of training data (one gauge with about 10 years,
+  against 531 basins), the local loss (MAE in m³/s, against NSE*/MSE) and the output (exp of mm/day scaled to m³/s,
+  against a linear output on standardized discharge).</p>
+</div>
+
+<!-- 2. TABLE -->
+<div class="common section-gap">
+  <h2>2 · Side by side</h2>
+  <div class="scroll"><table>
+    <tr><th>Item</th><th>Kratzert 2019</th><th>pyhydro (current)</th><th>Match</th></tr>
+    <tr><td>Training data</td><td>531 CAMELS basins, one model, ~9 yr each (≈1.7 M sequences)</td>
+        <td>local: 1 gauge, ~10 yr (≈3.6 k days); regional: 30 Krishna gauges (≈10⁵ pairs)</td>
+        <td class="bad">✗ key difference</td></tr>
+    <tr><td>Layers × hidden</td><td>1 × 256 (grid: 64-256, 1-2 layers)</td><td>2 × 256</td><td class="bad">✗ depth</td></tr>
+    <tr><td>Sequence</td><td>270 d (grid 90/180/270/365)</td><td>365 d (as Kratzert 2018 and NeuralHydrology defaults)</td>
+        <td class="mid">≈</td></tr>
+    <tr><td>Head</td><td>dropout 0.4 → Linear(256→1)</td><td>dropout 0.3 → Linear(256→1) → exp, clamp</td>
+        <td class="mid">≈ (output transform differs)</td></tr>
+    <tr><td>Target</td><td>discharge, standardized, linear output</td>
+        <td>mm/day per node → ×area/86.4 → m³/s (sum over units for DLSTM)</td><td class="bad">✗</td></tr>
+    <tr><td>Statics</td><td>27 CAMELS attributes, concatenated (LSTM) or into input gate (EA-LSTM)</td>
+        <td>DLSTM: 7 per mini; LLSTM local: off; regional: 9 per gauge, concatenated</td><td class="mid">≈</td></tr>
+    <tr><td>Dynamic</td><td>Maurer: prcp, tmin, tmax, srad, vp</td>
+        <td>prcp, tavg, pet (local); prcp, tmax, tmin, pet (regional)</td><td class="mid">≈</td></tr>
+    <tr><td>Loss</td><td>NSE* (ε = 0.1) or MSE</td><td>local: MAE (m³/s); regional: nse_star (ε = 0.1)</td>
+        <td class="mid">regional ✓, local ✗</td></tr>
+    <tr><td>Optimiser</td><td>Adam, lr 1e-3 → 5e-4 → 1e-4 (ealstm code)</td><td>AdamW 5e-4, wd 1e-3, constant (runners)</td>
+        <td class="mid">≈</td></tr>
+    <tr><td>Batch / epochs</td><td>256 / 30 (code)</td><td>64 local, 256 regional / 30</td><td class="mid">≈</td></tr>
+    <tr><td>Forget bias, clip</td><td>5 (ealstm code; NH default 3), clip 1</td><td>3, clip 1</td><td class="mid">≈</td></tr>
+    <tr><td>Seeds</td><td>8, ensemble mean</td><td>5, ensemble mean</td><td class="mid">≈</td></tr>
+  </table></div>
+  <p class="fn">Source note: the paper itself gives 531 basins, Maurer forcings, the 27 attributes, 256 cells, 1 layer,
+  dropout 0.4, 270-day sequences, NSE* with ε = 0.1, 8 seeds and the training period (1 Oct 1999 – 30 Sep 2008). The
+  optimiser and learning-rate schedule (Adam, 1e-3 → 5e-4 after epoch 10 → 1e-4 after epoch 25), batch 256, 30 epochs
+  and the initial forget-gate bias of 5 come from the public <code>ealstm</code> code that goes with the paper, not from
+  the paper text. NH = NeuralHydrology.</p>
+
+  <h3 style="margin-top:14px">Model size against data size</h3>
+  <p>Parameter counts were computed with <code>torch.nn.LSTM</code> (two bias vectors per gate, as in PyTorch) plus
+  the Linear(256 → 1) head. F = inputs per time step (dynamic + static).</p>
+  <div class="scroll"><table>
+    <tr><th>Model</th><th class="num">F</th><th class="num">1 × 256</th><th class="num">2 × 256 (current)</th>
+        <th class="num">Training sequences</th><th class="num">Params / sequence</th></tr>
+    <tr><td>Kratzert LSTM + statics (5 + 27)</td><td class="num">32</td><td class="num">297,217</td><td class="num">—</td>
+        <td class="num">≈ 1.7 M</td><td class="num">≈ 0.2</td></tr>
+    <tr><td>Kratzert EA-LSTM (paper equations)</td><td class="num">5 + 27</td><td class="num">208,641</td><td class="num">—</td>
+        <td class="num">≈ 1.7 M</td><td class="num">≈ 0.1</td></tr>
+    <tr><td>pyhydro LLSTM, local</td><td class="num">3</td><td class="num">267,521</td><td class="num">793,857</td>
+        <td class="num">≤ 3.7 k</td><td class="num">≈ 215</td></tr>
+    <tr><td>pyhydro DLSTM, local (7 statics)</td><td class="num">10</td><td class="num">274,689</td><td class="num">801,025</td>
+        <td class="num">≤ 3.7 k gauge days</td><td class="num">≈ 215</td></tr>
+    <tr><td>pyhydro regional, api + statics</td><td class="num">8 + 9</td><td class="num">281,857</td><td class="num">808,193</td>
+        <td class="num">≈ 10⁵</td><td class="num">≈ 8</td></tr>
+  </table></div>
+  <div class="warn">Kratzert et al. (§4): "our unpublished results indicate that it is often difficult to reliably train
+  an LSTM at a single catchment, even with multi-decade data records". The local LLSTM now has about
+  <b>a thousand times</b> more parameters per training sample than his model. Going from 1 to 2 layers triples the
+  parameter count, and it does so in the regime where data are already the limit.</div>
+</div>
+
+<!-- 3. ARCHITECTURES -->
+<div class="common section-gap">
+  <h2>3 · Architectures</h2>
+  <p>Shapes are for one training batch. B = target days in the batch, L = window length, N = mini-catchments
+  (38 for gauge 06 / 009-erdbwn).</p>
+</div>
+
+<div class="trio">
+  <!-- Kratzert -->
+  <div class="box k">
+    <h3><span class="tag">K</span>Kratzert EA-LSTM</h3>
+    <div class="stack">
+      <div class="side">
+        <div class="blk in">static x<sub>s</sub><small>[B, 27]</small></div>
+        <div class="blk in">dynamic x<sub>d</sub>[t]<small>[B, 270, 5]</small></div>
+      </div>
+      <div class="side"><div class="down">↓</div><div class="down">↓</div></div>
+      <div class="side">
+        <div class="blk core">input gate i<small>σ(W<sub>i</sub>x<sub>s</sub>+b<sub>i</sub>)</small><small>fixed in time</small></div>
+        <div class="blk core">f[t], g[t], o[t]<small>from x<sub>d</sub>[t], h[t−1]</small></div>
+      </div>
+      <div class="down">↓</div>
+      <div class="blk core">1 LSTM layer, 256 cells<small>c[t] = f⊙c[t−1] + i⊙g[t]</small><small>h[t] = o⊙tanh(c[t])</small></div>
+      <div class="down">↓</div>
+      <div class="blk">h[T] (last step)<small>[B, 256]</small></div>
+      <div class="down">↓</div>
+      <div class="blk">dropout 0.4 → Linear 256 → 1</div>
+      <div class="down">↓</div>
+      <div class="blk out">Q̂ (standardized discharge)<small>[B]</small></div>
+    </div>
+    <div class="eq">i    = σ(W_i x_s + b_i)
+f[t] = σ(W_f x_d[t] + U_f h[t−1] + b_f)
+g[t] = tanh(W_g x_d[t] + U_g h[t−1] + b_g)
+o[t] = σ(W_o x_d[t] + U_o h[t−1] + b_o)</div>
+    <p class="note">The statics choose <i>which</i> of the 256 cells a basin writes into. The rest is a normal LSTM.
+    His plain variant, "LSTM with static inputs", concatenates the 27 statics to x<sub>d</sub>[t] at every step instead.
+    That variant scored slightly <b>higher</b> (ensemble median NSE 0.76 vs 0.74, Tab. 2). The EA gate gives an
+    interpretable basin embedding, not more skill.</p>
+  </div>
+
+  <!-- LLSTM -->
+  <div class="box l">
+    <h3><span class="tag">L</span>pyhydro LLSTM (lumped)</h3>
+    <div class="stack">
+      <div class="blk in">gauge forcing prcp, tavg, pet<small>[B, 365, 3]</small><small>statics: off (local)</small></div>
+      <div class="down">↓</div>
+      <div class="blk core">LSTM layer 1, 256<small>forget bias 3</small></div>
+      <div class="down">↓ dropout 0.3</div>
+      <div class="blk core">LSTM layer 2, 256</div>
+      <div class="down">↓</div>
+      <div class="blk">h[:, −1]<small>[B, 256]</small></div>
+      <div class="down">↓</div>
+      <div class="blk">dropout 0.3 → Linear 256 → 1 → z</div>
+      <div class="down">↓</div>
+      <div class="blk">q = exp(min(z, 10))<small>mm/day, ≥ 0</small></div>
+      <div class="down">↓</div>
+      <div class="blk out">Q = q · A / 86.4<small>m³/s, [B]</small></div>
+    </div>
+    <p class="note">Statics are switched off in the basin runner (<code>basin_runner.py:136</code>). With one node,
+    a StandardScaler fitted across nodes turns every static into 0. The regional LLSTM is the same network with 30
+    gauges as nodes and 9 statics per gauge, so there the statics carry information.
+    The output bias starts at log(mean training flow per unit).</p>
+  </div>
+
+  <!-- DLSTM -->
+  <div class="box d">
+    <h3><span class="tag">D</span>pyhydro DLSTM (discretized)</h3>
+    <div class="stack">
+      <div class="side">
+        <div class="blk in">forcing per mini<small>[N, B, 365, 3]</small></div>
+        <div class="blk in">7 statics per mini<small>[N, 7] → every step</small></div>
+      </div>
+      <div class="down">↓ concat, reshape to [N·B, 365, 10]</div>
+      <div class="blk core">shared LSTM 2 × 256<small>same weights for every mini</small></div>
+      <div class="down">↓</div>
+      <div class="blk">h[:, −1] → dropout → Linear → exp<small>q<sub>i</sub> in mm/day, [N, B]</small></div>
+      <div class="down">↓</div>
+      <div class="blk">× (A<sub>i</sub> / ΣA) · A / 86.4<small>contribution of mini i, m³/s</small></div>
+      <div class="down">↓</div>
+      <div class="blk out">Q<sub>gauge</sub> = Σ<sub>i</sub> contribution<sub>i</sub><small>[B]</small></div>
+    </div>
+    <p class="note">No Kratzert counterpart. The loss sees only the gauge sum, so each mini's output is learned
+    indirectly. No routing or messages between minis. One batch of 64 days is N × 64 = 2,432 sequences of 365 steps
+    for gauge 009-erdbwn, so memory and run time grow with depth and width.</p>
+  </div>
+</div>
+
+<!-- 4. STATICS -->
+<div class="common section-gap">
+  <h2>4 · Kratzert's static features, and why he chose them</h2>
+  <div class="scroll"><table>
+    <tr><th>Group</th><th>Attributes (CAMELS names)</th><th>Morris rank (Tab. 4)</th></tr>
+    <tr><td>Climate (9)</td><td><code>p_mean</code>, <code>pet_mean</code>, <code>aridity</code> (PET/P), <code>p_seasonality</code>,
+        <code>frac_snow</code>, <code>high_prec_freq</code>, <code>high_prec_dur</code>, <code>low_prec_freq</code>, <code>low_prec_dur</code></td>
+        <td>1, 2, 5, 6, 7, 12, 13, 15, 19</td></tr>
+    <tr><td>Topography (3)</td><td><code>elev_mean</code>, <code>slope_mean</code>, <code>area_gages2</code></td><td>3, 4, 8</td></tr>
+    <tr><td>Vegetation (5)</td><td><code>frac_forest</code>, <code>lai_max</code>, <code>lai_diff</code>, <code>gvf_max</code>, <code>gvf_diff</code></td>
+        <td>16, 20, 21, 22, 25</td></tr>
+    <tr><td>Soil (8)</td><td><code>soil_depth_pelletier</code>, <code>soil_depth_statsgo</code>, <code>soil_porosity</code>,
+        <code>soil_conductivity</code>, <code>max_water_content</code>, <code>sand_frac</code>, <code>silt_frac</code>, <code>clay_frac</code></td>
+        <td>11, 14, 17, 18, 23, 24, 26, 27</td></tr>
+    <tr><td>Geology (2)</td><td><code>carbonate_rocks_frac</code>, <code>geol_permeability</code></td><td>9, 10</td></tr>
+  </table></div>
+
+  <h3 style="margin-top:12px">Why these 27</h3>
+  <ul>
+    <li><b>Available anywhere.</b> They are the subset of the Addor et al. (2017) CAMELS attributes that can be
+      derived from remote sensing or CONUS-wide data products, so the same model can run in ungauged basins.</li>
+    <li><b>No discharge signatures.</b> Runoff ratio, baseflow index and similar signatures are computed from the
+      target, so they are left out. Signatures appear only later, to check that the learned basin embedding is
+      hydrologically meaningful.</li>
+    <li><b>They tell basins apart.</b> Adding them raised the mean NSE by 0.30 (NSE* loss) and 0.44 (MSE loss), and cut
+      the basins with NSE ≤ 0 from 28 to 3 (single model, NSE*). The gain is largest in the basins that do worst.</li>
+    <li><b>The model does not memorise basins.</b> Adding Gaussian noise to the statics lowers skill smoothly
+      (median NSE 0.71 → 0.48 at σ = 1), so the model has learned a smooth mapping from attributes to behaviour
+      rather than a lookup table of basin IDs.</li>
+    <li><b>What mattered most:</b> climate indices (mean precipitation, aridity) and topography (area, elevation).
+      Soil and vegetation ranked lowest.</li>
+  </ul>
+
+  <h3 style="margin-top:12px">How the pyhydro statics compare</h3>
+  <div class="scroll"><table>
+    <tr><th>Model</th><th>Statics</th><th>Comment</th></tr>
+    <tr><td>DLSTM (local)</td><td>area, elev_mean, slope_mean, longest_flowpath_km, drainage_density,
+        relative_travel_time, curve_number</td><td>They vary across the minis of one basin, so the shared LSTM can tell
+        minis apart. Travel time and curve number have no CAMELS equivalent.</td></tr>
+    <tr><td>LLSTM (local)</td><td>off</td><td>One node: nothing to tell apart.</td></tr>
+    <tr><td>Regional LLSTM</td><td>log10 area, elev_mean, slope_mean, drainage_density, longest_flowpath_km,
+        curve_number, crops_frac, soil_awc, log1p(total_storage)</td><td>Reservoir storage matters in the Krishna. CAMELS
+        basins were chosen for low human impact, so Kratzert did not need it.</td></tr>
+  </table></div>
+  <div class="callout"><b>Gap: the climate group is missing.</b> It ranked highest for Kratzert. It was left out here because
+  <code>clim.csv</code> spans the test years. That concern is smaller than it looks. Climate indices come from
+  <i>forcing</i>, not from discharge, so they do not leak the target, and the CAMELS indices Kratzert used were also
+  computed over a window that overlaps his test period. A clean fix: recompute <code>p_mean</code>,
+  <code>pet_mean</code>, <code>aridity</code>, <code>high/low_prec_freq/dur</code> and a seasonality index from the
+  <b>training-period forcing only</b>, and add them to the regional statics.</div>
+  <p class="note">The regional results already go the same way as Kratzert's. Statics raise the median test NSE over the 30
+  Krishna gauges from 0.34 to 0.41 (5-seed means, <code>docs/presentation/regional_statics.md</code>). Kratzert's
+  ensemble median went from 0.64 to 0.76.</p>
+</div>
+
+<!-- 5. API -->
+<div class="common section-gap">
+  <h2>5 · The multi-API idea</h2>
+  <p>Each <code>k</code> adds one daily input per precipitation column (<code>features.py:34</code>):</p>
+  <div class="eq">API_k(d) = P(d) + k · API_k(d−1)  =  Σ_{j≥0} k^j · P(d−j)        k ∈ {0.85, 0.95, 0.98, 0.995}</div>
+  <p>The index starts at its steady state, mean(P over the first 365 days) / (1 − k), so even the slowest one is realistic
+  from day 1. It is causal.</p>
+
+  <svg viewBox="0 0 680 222" width="100%" role="img" aria-label="Weight that each API gives to rain j days ago, for k = 0.85, 0.95, 0.98 and 0.995, with the 365-day input window shaded">
+    <rect class="win" x="40" y="10" width="547.5" height="170"/>
+    <text x="300" y="28" text-anchor="middle">365-day LSTM input window</text>
+    <line class="axis" x1="40" y1="180" x2="650" y2="180"/>
+    <line class="axis" x1="40" y1="10" x2="40" y2="180"/>
+    <text x="40" y="198" text-anchor="middle">0</text>
+    <text x="190" y="198" text-anchor="middle">100</text>
+    <text x="340" y="198" text-anchor="middle">200</text>
+    <text x="490" y="198" text-anchor="middle">300</text>
+    <text x="587.5" y="198" text-anchor="middle">365</text>
+    <text x="345" y="216" text-anchor="middle">days ago (j)</text>
+    <text x="34" y="14" text-anchor="end">1</text>
+    <text x="34" y="184" text-anchor="end">0</text>
+    <text x="12" y="100" text-anchor="middle" transform="rotate(-90 12 100)">weight k^j</text>
+    <polyline fill="none" stroke="var(--c1)" stroke-width="2.2" points="40.0,10.0 46.0,91.3 52.0,133.7 58.0,155.8 64.0,167.4 70.0,173.4 76.0,176.6 82.0,178.2 88.0,179.1 94.0,179.5 100.0,179.7 130.0,180.0 650,180"/>
+    <polyline fill="none" stroke="var(--c2)" stroke-width="2.2" points="40.0,10.0 46.0,41.5 52.0,67.2 58.0,88.1 64.0,105.2 70.0,119.1 76.0,130.4 82.0,139.6 88.0,147.1 94.0,153.2 100.0,158.2 106.0,162.2 112.0,165.5 118.0,168.2 124.0,170.4 130.0,172.2 136.0,173.6 142.0,174.8 148.0,175.8 154.0,176.6 160.0,177.2 172.0,178.1 184.0,178.8 196.0,179.2 220.0,179.6 250.0,179.9 310.0,180.0 650,180"/>
+    <polyline fill="none" stroke="var(--c3)" stroke-width="2.2" points="40.0,10.0 46.0,23.2 52.0,35.4 58.0,46.6 64.0,57.0 70.0,66.5 76.0,75.3 82.0,83.4 88.0,90.9 94.0,97.9 100.0,104.2 106.0,110.1 112.0,115.5 118.0,120.5 124.0,125.2 130.0,129.4 136.0,133.3 142.0,137.0 148.0,140.3 154.0,143.4 160.0,146.2 166.0,148.9 172.0,151.3 178.0,153.5 184.0,155.6 190.0,157.5 196.0,159.2 202.0,160.8 208.0,162.3 214.0,163.7 220.0,164.9 232.0,167.2 244.0,169.1 256.0,170.7 268.0,172.1 280.0,173.3 292.0,174.3 304.0,175.1 316.0,175.9 328.0,176.5 340.0,177.0 352.0,177.5 364.0,177.8 388.0,178.4 412.0,178.9 436.0,179.2 460.0,179.4 496.0,179.6 532.0,179.8 568.0,179.9 640.0,179.9"/>
+    <polyline fill="none" stroke="var(--c4)" stroke-width="2.2" points="40.0,10.0 46.0,13.4 52.0,16.7 58.0,19.9 64.0,23.1 70.0,26.2 76.0,29.3 82.0,32.3 88.0,35.2 94.0,38.1 100.0,40.9 106.0,43.6 112.0,46.4 118.0,49.0 124.0,51.6 130.0,54.2 136.0,56.7 142.0,59.1 148.0,61.5 154.0,63.9 160.0,66.2 166.0,68.4 172.0,70.6 178.0,72.8 184.0,74.9 190.0,77.0 196.0,79.1 202.0,81.1 208.0,83.0 214.0,85.0 220.0,86.8 226.0,88.7 232.0,90.5 238.0,92.3 244.0,94.0 250.0,95.7 256.0,97.4 262.0,99.0 268.0,100.6 274.0,102.2 280.0,103.8 286.0,105.3 292.0,106.8 298.0,108.2 304.0,109.6 310.0,111.0 316.0,112.4 322.0,113.7 328.0,115.1 334.0,116.4 340.0,117.6 346.0,118.9 352.0,120.1 358.0,121.3 364.0,122.4 370.0,123.6 376.0,124.7 382.0,125.8 388.0,126.9 394.0,127.9 400.0,129.0 406.0,130.0 412.0,131.0 418.0,131.9 424.0,132.9 430.0,133.8 436.0,134.7 442.0,135.6 448.0,136.5 454.0,137.4 460.0,138.2 466.0,139.1 472.0,139.9 478.0,140.7 484.0,141.4 490.0,142.2 496.0,143.0 502.0,143.7 508.0,144.4 514.0,145.1 520.0,145.8 526.0,146.5 532.0,147.2 538.0,147.8 544.0,148.4 550.0,149.1 556.0,149.7 562.0,150.3 568.0,150.9 574.0,151.5 580.0,152.0 586.0,152.6 592.0,153.1 598.0,153.7 604.0,154.2 610.0,154.7 616.0,155.2 622.0,155.7 628.0,156.2 634.0,156.6 640.0,157.1"/>
+  </svg>
+  <div class="legend">
+    <span style="color:var(--c1)">k = 0.85 · half-life 4.3 d</span>
+    <span style="color:var(--c2)">k = 0.95 · 13.5 d</span>
+    <span style="color:var(--c3)">k = 0.98 · 34 d</span>
+    <span style="color:var(--c4)">k = 0.995 · 138 d · 16 % weight left at 365 d</span>
+  </div>
+
+  <div class="pair">
+    <div class="box k">
+      <h3>What it adds</h3>
+      <ul>
+        <li><b>A shortcut, not new information, for k ≤ 0.98.</b> One LSTM cell with forget gate f ≈ k and input
+          i·g ≈ P <i>is</i> this exponential filter. All of its weight lies inside the 365-day window
+          (0.98³⁶⁵ ≈ 0.0006), so the network could build it from raw P. Handing it over is an inductive bias that
+          makes optimisation easier when data are scarce, and data are scarce here (≈3.6 k days locally, against 1.7 M
+          sequences for Kratzert).</li>
+        <li><b>Genuinely new information for k = 0.995.</b> 16 % of its weight comes from rain <i>older</i> than the
+          window, which no 365-day LSTM can see. That is multi-year storage: groundwater, and the reservoir carry-over
+          that dominates the dry Bhima gauges.</li>
+        <li><b>A way to shorten the window.</b> If the API terms carry the long memory, <code>seq_length</code> could drop to
+          90–180 days. DLSTM cost grows with N × L, so this matters most there.</li>
+      </ul>
+    </div>
+    <div class="box d">
+      <h3>Caveats</h3>
+      <ul>
+        <li>The four series are strongly collinear (0.95 and 0.98 especially). The scaler handles their very different
+          magnitudes (∝ 1/(1−k)), but the network has to sort out the redundancy.</li>
+        <li>They are built only from <code>prcp</code> (<code>lagged_columns</code>). No ET or temperature memory.</li>
+        <li>It is not Kratzert's setup. He fed raw forcing only, so this is an extension, and it needs its own ablation.</li>
+        <li>The spin-up uses the mean of the first 365 days. That is fine for scored days, which all come after the
+          364-day warm-up.</li>
+      </ul>
+    </div>
+  </div>
+
+  <h3 style="margin-top:14px">Evidence so far (Krishna, 30 gauges, test June 1996 – May 2006)</h3>
+  <div class="scroll"><table>
+    <tr><th>Run</th><th>Inputs</th><th class="num">Median test NSE</th><th class="num">NSE &gt; 0</th><th class="num">Median PBIAS</th></tr>
+    <tr><td><code>regional_static_original</code>, seed 1</td><td>lags (P(d)…P(d−364)) + statics</td>
+        <td class="num">0.38</td><td class="num">27</td><td class="num">—</td></tr>
+    <tr><td><code>regional_static_original</code>, 5-seed ensemble</td><td>lags + statics</td>
+        <td class="num">0.41</td><td class="num">27</td><td class="num">−15.2 %</td></tr>
+    <tr><td><code>regional_api_static_api</code>, seed 1</td><td>365-day sequence + 4 API + statics</td>
+        <td class="num"><b>0.43</b></td><td class="num">29</td><td class="num">−9.7 %</td></tr>
+  </table></div>
+  <p>Seed against seed, the API run beats the lags run on <b>25 of 30</b> gauges. Its single seed beats the lags 5-seed
+  ensemble on 23 of 30. The largest gains are at the dry, dammed Bhima gauges: Narsingpur −0.82 → 0.03,
+  Sarati −0.49 → 0.30, Takli −0.95 → −0.18, Dhond 0.10 → 0.47. That fits the long-memory argument for k = 0.995.</p>
+  <div class="warn"><b>Not proof yet.</b> Two things changed at once: the input format (365 one-day lags fed as a single
+  step, against a 365-step sequence) <i>and</i> the API terms. The API run has only one seed, and the seed-to-seed spread
+  is about 0.035. Both runs used the old 1 × 32 network with a 32-unit ReLU head.</div>
+  <p><b>Ablation to settle it</b> (regional, statics on, seeds 1–5, the same network for every run):</p>
+  <ol>
+    <li><code>--inputs seq</code>: 365-day sequence, no API (the missing control)</li>
+    <li><code>--inputs api</code>: + API, all 4 values of k</li>
+    <li>sequence + API with <code>k = 0.995</code> only: tests the "beyond the window" part on its own</li>
+    <li><code>seq_length = 180</code> + all 4 API: tests whether API can replace window length</li>
+  </ol>
+  <p>If (2) ≈ (1), the short k values are redundant. If (3) ≈ (2), keep only the slow index. If (4) ≈ (2), use the
+  shorter window for DLSTM.</p>
+</div>
+
+<!-- 6. RECOMMENDATIONS -->
+<div class="common section-gap">
+  <h2>6 · To actually match Kratzert</h2>
+  <ol>
+    <li><b><code>num_layers = 1</code></b> in <code>settings.py</code>. His grid search chose 1. It cuts the parameters
+      to a third (0.79 M → 0.27 M) and the DLSTM run time with them. Keep 2 × 256 only as an ablation.</li>
+    <li><b>Local loss</b>: <code>loss_function="nse"</code> (for one gauge this is MSE up to a constant) instead of MAE.
+      Dropout 0.4 if you want the exact value.</li>
+    <li><b>Lead with the regional model.</b> That is the setting his results come from. A 0.8 M-parameter network
+      on about 10 years of one gauge is over-parameterised whatever its shape.</li>
+    <li><b>Add training-period climate indices</b> to the regional statics (§4).</li>
+    <li><i>Optional:</i> an EA-LSTM switch (statics → constant input gate) for an interpretable basin or mini
+      embedding. Expect about the same skill, not more.</li>
+  </ol>
+</div>
+
+<!-- 7. REFERENCES -->
+<div class="common section-gap">
+  <h2>7 · References</h2>
+  <ul>
+    <li>Kratzert, F., Klotz, D., Shalev, G., Klambauer, G., Hochreiter, S., Nearing, G. (2019). Towards learning universal,
+      regional, and local hydrological behaviors via machine learning applied to large-sample datasets. <i>HESS</i> 23,
+      5089–5110. arXiv 1907.08456. Model and setup: §2.2–2.6; results: Tab. 2–4; attributes: App. A; grid search: App. B.</li>
+    <li>Kratzert, F., Klotz, D., Brenner, C., Schulz, K., Herrnegger, M. (2018). Rainfall–runoff modelling using Long
+      Short-Term Memory (LSTM) networks. <i>HESS</i> 22, 6005–6022. Source of the 365-day window.</li>
+    <li>Addor, N., Newman, A. J., Mizukami, N., Clark, M. P. (2017). The CAMELS data set: catchment attributes and
+      meteorology for large-sample studies. <i>HESS</i> 21, 5293–5313.</li>
+    <li>Kohler, M. A., Linsley, R. K. (1951). Predicting the runoff from storm rainfall. US Weather Bureau Research Paper 34.
+      Antecedent precipitation index.</li>
+    <li>NeuralHydrology (Kratzert et al., 2022, <i>JOSS</i>): its example CAMELS configs use
+      <code>initial_forget_bias = 3</code>, <code>seq_length = 365</code>, <code>hidden_size = 256</code>.</li>
+    <li>pyhydro: <code>src/model/settings.py</code>, <code>model.py</code>, <code>features.py</code>,
+      <code>basin_runner.py</code>, <code>regional.py</code>; <code>docs/LSTMs.html</code>;
+      <code>docs/presentation/regional_statics.md</code>; Krishna runs in <code>outputs/04_krishna/models/</code>.</li>
+  </ul>
+</div>
+
+</main>
+</body>
+</html>

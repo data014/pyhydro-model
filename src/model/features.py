@@ -1,4 +1,4 @@
-"""Model inputs: the daily forcing (optional rain lags / rolling means), scaling, torch tensors.
+"""Model inputs: the daily forcing (optional antecedent precipitation indices), scaling, torch tensors.
 
 No calendar inputs: the model sees the forcing of the previous `seq_length` days (training.windows).
 Scaling is `sklearn.preprocessing.StandardScaler` (z = (x - mean) / std, population std; a constant column
@@ -10,43 +10,31 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 import torch
+from scipy.signal import lfilter
 from sklearn.preprocessing import StandardScaler
 
 
-def shift_by_days(array, days):
-    """Shift right along time by `days`; the leading days repeat day 0. Causal: a
-    value at t only ever comes from t-days, so no future information leaks back."""
-    shifted = np.empty_like(array)
-    shifted[:, days:] = array[:, :-days]
-    shifted[:, :days] = array[:, :1]
-    return shifted
-
-
-def rolling_mean(array, days):
-    """Mean over the last `days` days, today included. Causal; the first days average what exists."""
-    csum = np.cumsum(array, axis=1, dtype="float64")
-    out = csum.copy()
-    out[:, days:] -= csum[:, :-days]
-    return out / np.minimum(np.arange(1, array.shape[1] + 1), days)
+def antecedent_index(array, k, spinup_days=365):
+    """API(d) = P(d) + k API(d-1) along time (Kohler & Linsley 1951). Causal. The index starts at the steady state
+    of the first `spinup_days` mean, mean / (1 - k), so even a slow index (k -> 1) is realistic from day 1."""
+    api_before = array[:, :spinup_days].mean(axis=1, keepdims=True) / (1 - k)              # API(-1), [N, 1]
+    return lfilter([1.0], [1.0, -k], array, axis=1, zi=k * api_before)[0]
 
 
 def build_dynamic_inputs(data, cfg):
-    """Forcing (+ optional lags / rolling means) -> ([N, T, Fd] float32, ordered names)."""
+    """Forcing (+ optional API of `cfg.api_columns`) -> ([N, T, Fd] float32, ordered names)."""
     n_units, n_days = data.n_units, data.n_days
     by_name = {name: data.dynamic_raw[..., j] for j, name in enumerate(cfg.dynamic_feature_names)}
     names = list(cfg.dynamic_feature_names)
 
-    for column in cfg.lagged_columns:
-        for days in cfg.lag_days:
-            by_name[f"{column}_lag{days}"] = shift_by_days(by_name[column], days)
-            names.append(f"{column}_lag{days}")
-        for days in cfg.rolling_mean_days:
-            by_name[f"{column}_mean{days}d"] = rolling_mean(by_name[column], days)
-            names.append(f"{column}_mean{days}d")
+    for column in cfg.api_columns if cfg.api_k else []:
+        for k in cfg.api_k:
+            by_name[f"{column}_api{k}"] = antecedent_index(by_name[column], k)
+            names.append(f"{column}_api{k}")
 
     dynamic = np.stack([by_name[name] for name in names], axis=-1).astype("float32")   # [N, T, Fd]
     assert dynamic.shape == (n_units, n_days, len(names))
-    return dynamic, names                       # lags reaching before the record only hit cfg.warmup_days
+    return dynamic, names
 
 
 def apply_scaler(array, scaler):
@@ -61,10 +49,9 @@ class ModelInputs:
     target_tensor: torch.Tensor         # [T] m3/s, unobserved days zero-filled (the mask ignores them)
     train_mask_tensor: torch.Tensor     # [T] 1.0 on observed training days with a full input window
     dynamic_names: list
-    seq_length: int                     # input window: day d is predicted from days d - seq_length .. d - 1
+    seq_length: int                     # input window: day d is predicted from days d - seq_length + 1 .. d
     dynamic_scaler: StandardScaler = None   # fitted on training days; None when cfg.scale_inputs is False
     static_scaler: StandardScaler = None    # fitted across the nodes; None when off or no statics
-    include_target_day: bool = False       # True: the window is d - seq_length + 1 .. d
 
 
 def make_tensors(data, target, cfg) -> ModelInputs:
@@ -89,7 +76,7 @@ def make_tensors(data, target, cfg) -> ModelInputs:
         target_tensor=torch.tensor(np.nan_to_num(target.observed_cms), dtype=torch.float32),
         train_mask_tensor=torch.tensor(target.split_masks["train"], dtype=torch.float32),
         dynamic_names=names, seq_length=cfg.seq_length,
-        dynamic_scaler=dynamic_scaler, static_scaler=static_scaler, include_target_day=cfg.include_target_day)
+        dynamic_scaler=dynamic_scaler, static_scaler=static_scaler)
 
 
 def _pick_sample(data, cfg, unit_id, date, seed):
@@ -106,24 +93,22 @@ def _pick_sample(data, cfg, unit_id, date, seed):
 
 def sample_input_row(data, cfg, unit_id=None, date=None, seed=0) -> pd.DataFrame:
     """One unscaled model-input row: the dynamic features of one (unit, day), the unit's statics, and the
-    gauge discharge of the next day (the target that this day's forcing feeds, as the last step of its window).
+    gauge discharge of that same day (the target whose window ends on this day's forcing).
     Defaults to a random observed day with a full input window in a random unit."""
     dynamic, names = build_dynamic_inputs(data, cfg)             # unscaled, [N, T, Fd]
     row, day = _pick_sample(data, cfg, unit_id, date, seed)
     sample = {"unit_id": data.unit_ids[row], "date": data.dates[day].date(), "split": data.split_of_day[day],
               **dict(zip(names, dynamic[row, day]))}
     sample.update(zip(data.static_names, data.static[row]))
-    nxt = day + 1
-    sample["next_day_discharge_cms"] = (data.raw_observed_cms[nxt] if nxt < data.n_days
-                                        and data.raw_has_observation[nxt] else np.nan)
+    sample["target_discharge_cms"] = data.raw_observed_cms[day] if data.raw_has_observation[day] else np.nan
     return pd.DataFrame([sample])
 
 
 def model_input_table(inputs, data, cfg) -> pd.DataFrame:
     """Everything the model receives, one row per (unit, day), after scaling. Inspect it with `.sample()`.
 
-    Statics repeat on every day of a unit. `next_day_discharge_cms` is the gauge discharge of the day after
-    `date` (never scaled): the forcing of day t is the last step of the window that predicts day t + 1."""
+    Statics repeat on every day of a unit. `target_discharge_cms` is the gauge discharge on `date` (never
+    scaled): the forcing of day t is the last step of the window that predicts day t."""
     n_units, n_days, n_dynamic = inputs.dynamic_tensor.shape
     table = pd.DataFrame(inputs.dynamic_tensor.reshape(-1, n_dynamic).numpy(), columns=inputs.dynamic_names)
     table.insert(0, "unit_id", np.repeat(data.unit_ids, n_days))
@@ -131,5 +116,5 @@ def model_input_table(inputs, data, cfg) -> pd.DataFrame:
     if inputs.static_tensor.shape[-1]:
         table[data.static_names] = np.repeat(inputs.static_tensor.numpy(), n_days, axis=0)
     observed = np.where(data.raw_has_observation, data.raw_observed_cms, np.nan)
-    table["next_day_discharge_cms"] = np.tile(np.append(observed[1:], np.nan), n_units)
+    table["target_discharge_cms"] = np.tile(observed, n_units)
     return table

@@ -120,6 +120,7 @@ class RegionRunConfig(LocalRunConfig):
         assert self.models == ("LLSTM",), "the regional model is LLSTM only"
         assert self.loss in LOSS_NAMES, f"loss must be one of {LOSS_NAMES}, got {self.loss!r}"
         assert self.inputs in INPUT_VARIANTS, f"inputs must be one of {list(INPUT_VARIANTS)}, got {self.inputs!r}"
+        assert not self.api_k, "the regional runner sets its API indices with --inputs api, not --api-k"
 
     @property
     def model_label(self) -> str:

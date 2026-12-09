@@ -68,28 +68,28 @@ class Config:
     # --- aggregation and model ---
     gauge_aggregation: str = "area_weighted"   # "sum": q_i in m3/s | "area_weighted": q_i in mm/day
     scale_inputs: bool = True                  # StandardScaler on the inputs; target stays in m3/s
-    hidden_size: int = 64                     # neurons per LSTM layer (Kratzert: 256)
+    hidden_size: int = 128                     # neurons per LSTM layer (Kratzert: 256)
     num_layers: int = 1                        # stacked LSTM layers
     head_sizes: list = field(default_factory=list)   # ReLU layers after the LSTM; [] = one Linear (Kratzert)
-    dropout: float = 0.3                       # on the last LSTM output, and between LSTM layers if num_layers > 1
+    dropout: float = 0.4                       # on the last LSTM output, and between LSTM layers if num_layers > 1
     initial_forget_bias: float = 5.0           # LSTM forget-gate bias at init (Kratzert's code); 0 = PyTorch default
     output_activation: str = "exp"             # "exp": no ceiling on peaks | "softplus": ablation
 
     # --- training ---
     # learning rate from each (1-based) epoch on: 1e-3, 5e-4 from epoch 11, 1e-4 from epoch 26 (Kratzert's code)
-    lr_schedule: dict = field(default_factory=lambda: {1: 1e-3, 11: 5e-4, 26: 1e-4})
+    lr_schedule: dict = field(default_factory=lambda: {1: 1e-3, 16: 5e-4, 31: 1e-4})
     weight_decay: float = 0.0           # AdamW; 0 = plain Adam, as Kratzert
-    max_epochs: int = 100
-    batch_size: int = 256               # target days (365-day windows) per optimiser step
+    max_epochs: int = 40
+    batch_size: int = 128               # target days (365-day windows) per optimiser step
     early_stop_patience: int = 30       # notebooks' fit() only (validation-driven)
     gradient_clip_norm: float = 1.0
     # fixed-epoch runners (local, regional): training NSE every N epochs and after the last; 0 = last only.
     # Monitoring only: it never changes the trained weights
-    train_eval_every: int = 5
+    train_eval_every: int = 2
     save_outputs: bool = True
 
     # --- upper-outlier threshold and action ---
-    outlier_action: str = "drop"        # "drop": day leaves loss and metrics | "clip": set to threshold | "none"
+    outlier_action: str = "none"        # "drop": day leaves loss and metrics | "clip": set to threshold | "none"
     outlier_quantile: float = 99.9      # percentile that sets the threshold
     outlier_fixed_cms: float = None     # a number in m3/s overrides the percentile
     outlier_threshold_from: list = field(default_factory=lambda: ["train", "val"])

@@ -32,6 +32,9 @@ written: no weights, no history.
         --train-start 1985-06-01 --train-end 1996-05-31 --test-start 1996-06-01 --test-end 2006-05-31 \
         --models LLSTM --epochs 30 --batch-size 256 --seq-length 365 --seeds 1
     python -m model.local --basin 04 --phase train --epochs 30 --seeds 1 2 3 4 5 --models DLSTM --loss mae
+    python -m model.local --basin 04 --phase train --models LLSTM --api-k 0.85 0.95 0.98 0.995 --run-tag api
+
+--api-k adds antecedent precipitation indices of prcp, API(d) = P(d) + k API(d-1), one input per k (default: none).
 """
 import argparse
 import json
@@ -93,6 +96,9 @@ class LocalRunConfig:
     loss_function: str = Config.loss_function           # "nse" | "mse" | "mae"
     weight_decay: float = Config.weight_decay           # 0 = plain Adam
     eval_every: int = Config.train_eval_every           # training NSE every N epochs + the last; 0 = last only
+    # antecedent precipitation indices API(d) = P(d) + k API(d-1) of prcp added as dynamic inputs, one per k;
+    # () = none (the default: forcing only)
+    api_k: tuple = ()
     seeds: tuple = (1, 2, 3, 4, 5)                      # -> columns _s1 .. _s5, in this order
     models: tuple = ("LLSTM", "DLSTM")
     outputs_dir: Path = OUTPUTS_DIR
@@ -112,6 +118,8 @@ class LocalRunConfig:
         assert self.hidden_size >= 1 and self.num_layers >= 1, "hidden_size and num_layers must be >= 1"
         assert 0 <= self.dropout < 1, "dropout is a fraction in [0, 1)"
         assert self.seeds and len(set(self.seeds)) == len(self.seeds), "seeds must be distinct"
+        self.api_k = tuple(float(k) for k in self.api_k)
+        assert all(0 < k < 1 for k in self.api_k), f"api_k values must lie in (0, 1), got {self.api_k}"
         unknown = [m for m in self.models if m not in UNIT_LEVEL_OF_MODEL]
         assert not unknown, f"unknown model(s) {unknown}; choose from {list(UNIT_LEVEL_OF_MODEL)}"
 
@@ -159,7 +167,7 @@ class LocalRunConfig:
             max_epochs=self.epochs, batch_size=self.batch_size, seq_length=self.seq_length,
             hidden_size=self.hidden_size, num_layers=self.num_layers, dropout=self.dropout,
             loss_function=self.loss_function, weight_decay=self.weight_decay,
-            train_eval_every=self.eval_every, save_outputs=False)
+            train_eval_every=self.eval_every, api_k=list(self.api_k), save_outputs=False)
         if model_name == "LLSTM":
             settings["use_static_features"] = False             # one node: scaled statics are all 0
         settings.update(self.config_overrides)
@@ -321,12 +329,15 @@ def train_basin(run_cfg: LocalRunConfig) -> dict:
     lstm = run_cfg.gauge_config(run_cfg.models[0], "", run_cfg.seeds[0])
     write_json(run_cfg.run_dir / "training_config.json",
                {**asdict(run_cfg), "availability_period": run_cfg.availability_period,
-                "dynamic_inputs": lstm.dynamic_feature_names, "lr_schedule": lstm.lr_schedule,
+                "dynamic_inputs": lstm.dynamic_feature_names,
+                "api_inputs": [f"{c}_api{k}" for c in lstm.api_columns for k in lstm.api_k],
+                "lr_schedule": lstm.lr_schedule,
                 "initial_forget_bias": lstm.initial_forget_bias, "gradient_clip_norm": lstm.gradient_clip_norm,
                 "gauges": gauge_ids, "torch": torch.__version__, "device": str(DEVICE)})
     print(f"training {list(run_cfg.models)} on {len(gauge_ids)} gauges x seeds {list(run_cfg.seeds)}: "
           f"{run_cfg.num_layers} x {run_cfg.hidden_size} LSTM, dropout {run_cfg.dropout}, inputs "
-          f"{lstm.dynamic_feature_names}, {run_cfg.epochs} epochs, batch {run_cfg.batch_size}, seq_length "
+          f"{lstm.dynamic_feature_names}" + (f" + API of {lstm.api_columns} with k {lstm.api_k}" if lstm.api_k else "")
+          + f", {run_cfg.epochs} epochs, batch {run_cfg.batch_size}, seq_length "
           f"{run_cfg.seq_length}, loss {run_cfg.loss_function}, lr {lstm.lr_schedule}, weight decay "
           f"{run_cfg.weight_decay}, forget bias {lstm.initial_forget_bias}, clip {lstm.gradient_clip_norm}; "
           f"train {run_cfg.train_period}, no validation; test {run_cfg.test_period} run once after training, "
@@ -426,6 +437,9 @@ def parse_args(argv=None, defaults: LocalRunConfig = None) -> tuple[str, LocalRu
     p.add_argument("--eval-every", type=int, default=d.eval_every,
                    help="training NSE every N epochs and after the last; 0 = last only (monitoring only, the weights "
                         "do not change; default from settings.Config: %(default)s)")
+    p.add_argument("--api-k", type=float, nargs="+", default=list(d.api_k), metavar="K",
+                   help="add antecedent precipitation indices API(d) = P(d) + k API(d-1) of prcp as dynamic inputs, "
+                        "one per k, e.g. --api-k 0.85 0.95 0.98 0.995 (default: none)")
     p.add_argument("--seeds", type=int, nargs="+", default=list(d.seeds))
     p.add_argument("--models", nargs="+", choices=list(UNIT_LEVEL_OF_MODEL), default=list(d.models))
     p.add_argument("--outputs-dir", type=Path, default=d.outputs_dir)
@@ -438,7 +452,7 @@ def parse_args(argv=None, defaults: LocalRunConfig = None) -> tuple[str, LocalRu
         epochs=a.epochs, seeds=tuple(a.seeds), models=tuple(a.models), outputs_dir=a.outputs_dir,
         run_tag=a.run_tag, batch_size=a.batch_size, seq_length=a.seq_length, hidden_size=a.hidden_size,
         num_layers=a.num_layers, dropout=a.dropout, loss_function=a.loss, weight_decay=a.weight_decay,
-        eval_every=a.eval_every)
+        eval_every=a.eval_every, api_k=tuple(a.api_k))
     return a.phase, run_cfg
 
 

@@ -113,6 +113,19 @@ def test_model_flags_reach_the_gauge_config():
         parse_args(["--basin", "4", "--loss", "sqrt_mse"])
 
 
+def test_api_k_flag_adds_api_inputs_to_the_gauge_config():
+    _, run_cfg = parse_args(["--basin", "4", "--api-k", "0.85", "0.995"])
+    cfg = run_cfg.gauge_config("LLSTM", "001-X", seed=1)
+    assert run_cfg.api_k == (0.85, 0.995) and cfg.api_k == [0.85, 0.995]
+    assert cfg.dynamic_feature_names == ["prcp(mm/day)", "tmax(C)", "tmin(C)"]
+    assert parse_args(["--basin", "4"])[1].gauge_config("LLSTM", "001-X", seed=1).api_k == []
+    with pytest.raises(AssertionError):
+        LocalRunConfig(basin="4", api_k=(1.0,))
+    from model.regional import RegionRunConfig
+    with pytest.raises(AssertionError):
+        RegionRunConfig(basin="4", api_k=(0.9,))                 # regional: --inputs api instead
+
+
 def test_kratzert_defaults_inputs_forget_bias_and_lr_schedule():
     from model.model import DiscretizedLSTM
     from model.training import lr_at

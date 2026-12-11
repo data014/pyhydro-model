@@ -490,11 +490,11 @@ def plot_training_curves(histories):
     return fig
 
 
-def plot_test_cdf(table, inputs):
+def plot_test_cdf(table, label):
     """CDF over gauges of the ensemble test NSE."""
     import matplotlib.pyplot as plt
     fig, ax = plt.subplots(figsize=(7, 4.5))
-    curves = [(inputs, table, "-", "tab:blue")]
+    curves = [(label, table, "-", "tab:blue")]
     for label, frame, style, color in curves:
         x = np.sort(frame["test_nse_ens"].dropna().clip(lower=-1).to_numpy())
         if len(x):
@@ -582,10 +582,10 @@ def write_plots(run_cfg, data, table, histories, ensemble, days):
     figures = {"training_curve": lambda: plot_training_curves(histories),
                "test_metrics_per_gauge": lambda: plot_test_metrics_per_gauge(
                    table, dict(zip(data.unit_ids, data.gauge_names))),
-               "test_cdf": lambda: plot_test_cdf(table, run_cfg.inputs),
+               "test_cdf": lambda: plot_test_cdf(table, run_cfg.model_label),
                "test_nse_vs_area": lambda: plot_nse_vs_area(table),
                "test_nse_map": lambda: plot_nse_map(data.basin_dir, table,
-                                                 "Regional LLSTM: test NSE per gauge watershed"),
+                                                 f"{run_cfg.model_label}: test NSE per gauge watershed"),
                "test_hydrographs_overview": lambda: plot_hydrograph_overview(
                    data, ensemble, days, rows["test_nse_ens"].reindex(data.unit_ids).to_numpy(), first_test_year)}
     figures.update({f"hydrographs/{code}_test": (lambda g=g, code=code: plot_gauge_hydrograph(

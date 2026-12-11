@@ -19,6 +19,23 @@ SEASONS = {1: "winter", 2: "winter", 3: "pre_monsoon", 4: "pre_monsoon", 5: "pre
 DAYS_PER_YEAR = 365.25
 
 
+class CellMap:
+    """A raster defined cell by cell from other rasters on the same grid (`fn` is elementwise). Zones.mean
+    evaluates it a block of rows at a time, so a basin-sized float64 intermediate (5 GB for 04 Krishna) is
+    never held whole; np.asarray() evaluates it all at once."""
+
+    def __init__(self, fn, *rasters):
+        self.fn, self.rasters, self.shape = fn, rasters, rasters[0].shape
+        self.size = int(np.prod(self.shape, dtype="int64"))
+
+    def __getitem__(self, key):  # a basic slice: the same cells of every input
+        return self.fn(*(a[key] for a in self.rasters))
+
+    def __array__(self, dtype=None, copy=None):
+        out = self.fn(*self.rasters)
+        return out if dtype is None else out.astype(dtype, copy=False)
+
+
 # ------------------------------------------------------------------------ zonal statistics
 class Zones:
     """Zonal statistics over a label raster (1..n), with zone 0 = every labelled cell."""
@@ -27,48 +44,81 @@ class Zones:
         flat = labels.ravel()
         self.shape = labels.shape
         self.sel = flat > 0
-        self.lab = flat[self.sel].astype("int64")
         self.n = int(n)
+        self.lab = flat[self.sel].astype("int32" if self.n < np.iinfo("int32").max else "int64")
         self.counts = np.bincount(self.lab, minlength=self.n + 1).astype("float64")
         self.counts[0] = self.lab.size
+
+    CHUNK = 50_000_000  # cells per block in mean / fractions: bounds their temporaries at ~1 GB
 
     def values(self, arr: np.ndarray) -> np.ndarray:
         assert arr.shape == self.shape, f"raster {arr.shape} != label grid {self.shape}"
         return arr.ravel()[self.sel]
 
-    def _sum_count(self, vals: np.ndarray):
-        ok = np.isfinite(vals)
-        s = np.bincount(self.lab[ok], weights=vals[ok], minlength=self.n + 1)
-        c = np.bincount(self.lab[ok], minlength=self.n + 1).astype("float64")
-        s[0], c[0] = vals[ok].sum(), ok.sum()
+    def _blocks(self, arr: np.ndarray):
+        """(labels, values) of the labelled cells in cell order, a block of rows at a time, so a basin-sized
+        raster is never copied whole (04 Krishna: 0.29 G cells, 2.3 GB per float64 copy)."""
+        assert arr.shape == self.shape, f"raster {arr.shape} != label grid {self.shape}"
+        sel = self.sel.reshape(self.shape)
+        step = max(1, self.CHUNK // max(1, int(np.prod(self.shape[1:], dtype="int64"))))
+        j = 0
+        for r in range(0, self.shape[0], step):
+            v = arr[r:r + step][sel[r:r + step]]
+            yield self.lab[j:j + v.size], v
+            j += v.size
+
+    def _sum_count(self, arr: np.ndarray):
+        """Per-zone sum and count of the finite cells of `arr` (a raster on the label grid); zone 0 = all."""
+        s, c = np.zeros(self.n + 1), np.zeros(self.n + 1)
+        for lab, v in self._blocks(arr):
+            v = v.astype("float64", copy=False)
+            ok = np.isfinite(v)
+            s += np.bincount(lab[ok], weights=v[ok], minlength=self.n + 1)
+            c += np.bincount(lab[ok], minlength=self.n + 1)
+        s[0], c[0] = s[1:].sum(), c[1:].sum()
         return s, c
 
     def mean(self, arr: np.ndarray) -> np.ndarray:
         """Mean over finite cells; NaN for a zone without one."""
-        s, c = self._sum_count(self.values(arr).astype("float64"))
+        s, c = self._sum_count(arr)
         with np.errstate(invalid="ignore", divide="ignore"):
             return np.where(c > 0, s / c, np.nan)
 
     def order_stats(self, arr: np.ndarray) -> dict[str, np.ndarray]:
-        """min, median, max over finite cells (one sort; a single zone uses O(N) selection instead)."""
+        """min, median, max over finite cells (one sort; a single zone uses O(N) selection instead).
+
+        Sorts the raster in its own dtype with int32 labels, and casts only the picked cells to float64
+        before any arithmetic, so the result equals a float64 sort while a 0.3 G-cell basin (04 Krishna)
+        needs about a third of the memory."""
         if self.n == 1:
             return self._order_stats_one(self.values(arr))
-        vals = self.values(arr).astype("float64")
-        ok = np.isfinite(vals)
-        lab, v = self.lab[ok], vals[ok]
-        order = np.lexsort((v, lab))
-        lab, v = lab[order], v[order]
+        v = self.values(arr)
+        if v.dtype.kind not in "fiub":
+            v = v.astype("float64")
+        lab = self.lab
+        if v.dtype.kind == "f":
+            ok = np.isfinite(v)
+            lab, v = lab[ok], v[ok]
+            del ok
         cnt = np.bincount(lab, minlength=self.n + 1)
+        order = np.lexsort((v, lab))
+        del lab
+        v = v[order]
+        del order
         start = np.concatenate([[0], np.cumsum(cnt)[:-1]])
         out = {k: np.full(self.n + 1, np.nan) for k in ("min", "median", "max")}
         has = cnt > 0
         has[0] = False
         st, ct = start[has], cnt[has]
-        out["min"][has] = v[st]
-        out["max"][has] = v[st + ct - 1]
-        out["median"][has] = (v[st + (ct - 1) // 2] + v[st + ct // 2]) / 2.0
+        f64 = lambda i: v[i].astype("float64")  # noqa: E731
+        out["min"][has] = f64(st)
+        out["max"][has] = f64(st + ct - 1)
+        out["median"][has] = (f64(st + (ct - 1) // 2) + f64(st + ct // 2)) / 2.0
         if v.size:
-            out["min"][0], out["max"][0], out["median"][0] = v.min(), v.max(), np.median(v)
+            lo, hi = (v.size - 1) // 2, v.size // 2
+            p = np.partition(v, [lo, hi]) if v.size > 1 else v
+            out["min"][0], out["max"][0] = float(v.min()), float(v.max())
+            out["median"][0] = (float(p[lo]) + float(p[hi])) / 2.0
         return out
 
     @staticmethod
@@ -89,19 +139,16 @@ class Zones:
 
     def fractions(self, arr: np.ndarray, nodata, codes) -> np.ndarray:
         """[n+1 x len(codes)] share of each code over the zone's VALID cells (0 if absent, NaN if none valid)."""
-        vals = self.values(arr)
-        ok = np.isfinite(vals) if vals.dtype.kind == "f" else np.ones(vals.shape, bool)
-        if nodata is not None:
-            ok &= vals != nodata
-        lab, cls = self.lab[ok], vals[ok]
-        total = np.bincount(lab, minlength=self.n + 1).astype("float64")
-        total[0] = lab.size
-        out = np.zeros((self.n + 1, len(codes)))
-        for j, code in enumerate(codes):
-            hit = cls == code
-            cnt = np.bincount(lab[hit], minlength=self.n + 1).astype("float64")
-            cnt[0] = hit.sum()
-            out[:, j] = cnt
+        total, out = np.zeros(self.n + 1), np.zeros((self.n + 1, len(codes)))
+        for lab, vals in self._blocks(arr):
+            ok = np.isfinite(vals) if vals.dtype.kind == "f" else np.ones(vals.shape, bool)
+            if nodata is not None:
+                ok &= vals != nodata
+            lab, cls = lab[ok], vals[ok]
+            total += np.bincount(lab, minlength=self.n + 1)
+            for j, code in enumerate(codes):
+                out[:, j] += np.bincount(lab[cls == code], minlength=self.n + 1)
+        total[0], out[0] = total[1:].sum(), out[1:].sum(axis=0)  # zone 0 = every labelled cell
         self._counted(out, total)
         return _shares(out, total)
 
@@ -126,7 +173,7 @@ class RecordingZones(Zones):
         self.records: list[tuple] = []
 
     def mean(self, arr: np.ndarray) -> np.ndarray:
-        s, c = self._sum_count(self.values(arr).astype("float64"))
+        s, c = self._sum_count(arr)
         self.records.append(("mean", s[1:].copy(), c[1:].copy()))
         with np.errstate(invalid="ignore", divide="ignore"):
             return np.where(c > 0, s / c, np.nan)
@@ -159,7 +206,8 @@ class ReplayZone:
         return rec
 
     def _full(self, arr) -> bool:
-        return np.asarray(arr).size == self.size and self.size > 1
+        size = arr.size if isinstance(arr, CellMap) else np.asarray(arr).size
+        return size == self.size and self.size > 1
 
     def mean(self, arr: np.ndarray) -> np.ndarray:
         if self._full(arr):
@@ -257,15 +305,24 @@ def load_cn_table(path=None) -> dict[int, tuple[float, float, float, float]]:
     return {int(r.code): (r.A, r.B, r.C, r.D) for r in df.itertuples(index=False)}
 
 
-def curve_number_raster(lulc, lulc_nodata, hsg, cn_table) -> np.ndarray:
+def curve_number_map(lulc, lulc_nodata, hsg, cn_table) -> CellMap:
     """Per-cell CN2 from LULC class x HSG (1..4; 0 = no soil -> D); NaN where LULC has no data."""
-    valid = lulc != lulc_nodata if lulc_nodata is not None else np.ones(lulc.shape, bool)
     lut = np.full((max(max(cn_table), int(lulc.max(initial=0))) + 1, 5), np.nan)
     for code, row in cn_table.items():
         lut[code, 1:] = row
-    h = np.where(np.isin(hsg, [1, 2, 3, 4]), hsg, NO_SOIL_HSG).astype(int)
-    code = np.where(valid, lulc, 0).astype(int)
-    return np.where(valid, lut[code, h], np.nan)
+
+    def cn(lulc, hsg):
+        valid = lulc != lulc_nodata if lulc_nodata is not None else np.ones(lulc.shape, bool)
+        h = np.where(np.isin(hsg, [1, 2, 3, 4]), hsg, NO_SOIL_HSG).astype(int)
+        code = np.where(valid, lulc, 0).astype(int)
+        return np.where(valid, lut[code, h], np.nan)
+
+    return CellMap(cn, lulc, hsg)
+
+
+def curve_number_raster(lulc, lulc_nodata, hsg, cn_table) -> np.ndarray:
+    """curve_number_map, evaluated."""
+    return np.asarray(curve_number_map(lulc, lulc_nodata, hsg, cn_table))
 
 
 def land(z: Zones, lulc, lulc_nodata, hsg, lc, cn_table) -> pd.DataFrame:
@@ -276,7 +333,7 @@ def land(z: Zones, lulc, lulc_nodata, hsg, lc, cn_table) -> pd.DataFrame:
     dom, dom_frac = _dominant(gf, gnames)
     cols = {f"{g}_frac": gf[:, j] for j, g in enumerate(gnames)}
     cols.update({"dom_land_cover": dom, "dom_land_cover_frac": dom_frac})
-    cols["curve_number"] = z.mean(curve_number_raster(lulc, lulc_nodata, hsg, cn_table))
+    cols["curve_number"] = z.mean(curve_number_map(lulc, lulc_nodata, hsg, cn_table))
     return _frame(z.n, cols)
 
 
@@ -329,28 +386,39 @@ def smu_table(layers: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame.from_dict(rows, orient="index").sort_index()
 
 
-def smu_lookup(smu: np.ndarray, nodata, values: pd.Series, fill=np.nan) -> np.ndarray:
+def smu_lookup_map(smu: np.ndarray, nodata, values: pd.Series, fill=np.nan) -> CellMap:
     """Per-cell value of a per-SMU series (index = SMU id); `fill` for unknown units and nodata."""
     top = int(max(int(smu.max(initial=0)), int(values.index.max()) if len(values) else 0))
     lut = np.full(top + 1, fill, dtype="float64")
     lut[values.index.to_numpy("int64")] = values.to_numpy("float64")
-    out = lut[smu.astype("int64")]
-    if nodata is not None:
-        out[smu == nodata] = fill
-    return out
+
+    def look(smu):
+        out = lut[smu.astype("int64")]
+        if nodata is not None:
+            out[smu == nodata] = fill
+        return out
+
+    return CellMap(look, smu)
+
+
+def smu_lookup(smu: np.ndarray, nodata, values: pd.Series, fill=np.nan) -> np.ndarray:
+    """smu_lookup_map, evaluated."""
+    return np.asarray(smu_lookup_map(smu, nodata, values, fill))
 
 
 def soil(z: Zones, smu, smu_nodata, table: pd.DataFrame) -> pd.DataFrame:
     """Cell means of the per-SMU soil properties (smu_table) over each zone."""
     cols = {}
     for c in [c for c in table.columns if c.endswith(("_top", "_sub"))] + ["soil_awc"]:
-        cols[c] = z.mean(smu_lookup(smu, smu_nodata, table[c]))
-    hf = np.column_stack([z.mean(smu_lookup(smu, smu_nodata, table[f"hsg_{g}_frac"])) for g in HSG_NAMES.values()])
+        cols[c] = z.mean(smu_lookup_map(smu, smu_nodata, table[c]))
+    hf = np.column_stack([z.mean(smu_lookup_map(smu, smu_nodata, table[f"hsg_{g}_frac"]))
+                          for g in HSG_NAMES.values()])
     for j, g in enumerate(HSG_NAMES.values()):
         cols[f"hsg_{g}_frac"] = hf[:, j]
     cols["dom_hsg"] = np.array([None if v is None else str(v).upper()
                                 for v in _dominant(hf, list(HSG_NAMES.values()))[0]], dtype=object)
-    has = (smu != smu_nodata).astype("float64") if smu_nodata is not None else np.ones(smu.shape)
+    has = (CellMap(lambda s: (s != smu_nodata).astype("float64"), smu) if smu_nodata is not None
+           else CellMap(lambda s: np.ones(s.shape), smu))
     cols["soil_coverage_frac"] = z.mean(has)
     return _frame(z.n, cols)
 

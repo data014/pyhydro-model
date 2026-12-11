@@ -1,4 +1,0 @@
-station_code,lon,lat,note
-002-LKDHYD,76.34456,16.22976,"QA proposal: Krishna River, 47,644 km2 vs ref 47,850 (-0.4 %, was -100.0 %), 3685 m from the reported point; ref Narayanpur (Basava Sagar) dam EIA data via https://tshivajirao.blogspot.com/2011/02"
-033-LKDHYD,80.207,16.56633,"hand-checked position, CWC25 p.91 (CW1KRL001126); CAMELS-IND 04035; see docs/gauge_snapping_qa.md"
-036-lgdhyd,79.626,18.377,"hand-checked position, CWC25 p.93 (CW1PRA000894); see docs/gauge_snapping_qa.md"

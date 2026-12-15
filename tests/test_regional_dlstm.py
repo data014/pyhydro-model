@@ -162,3 +162,20 @@ def test_ministack_rows():
                       dynamic_raw=None, static=np.zeros((3, 0)), static_names=[], offsets=np.array([0, 2]),
                       counts=np.array([2, 1]))
     assert stack.n_rows == 3
+
+
+def test_memory_budget_passes_a_device_index(monkeypatch):
+    """torch >= 2.15 refuses set_per_process_memory_fraction(f, torch.device("cuda")): it needs an index."""
+    from torch.cuda._utils import _get_device_index
+
+    import model.regional_dlstm as rd
+
+    calls = {}
+    monkeypatch.setattr(rd, "DEVICE", rd.torch.device("cuda"))
+    monkeypatch.setattr(rd.torch.cuda, "mem_get_info", lambda device=None: (30 * rd.GB, 32 * rd.GB))
+    monkeypatch.setattr(rd.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(rd.torch.cuda, "get_device_name", lambda device=None: "fake GPU")
+    monkeypatch.setattr(rd.torch.cuda, "set_per_process_memory_fraction",
+                        lambda fraction, device: calls.update(fraction=fraction, index=_get_device_index(device)))
+    out = rd.memory_budget(SimpleNamespace(gpu_max_gb=14.0, gpu_reserve_gb=2.0, ram_reserve_gb=2.0))
+    assert calls == {"fraction": 14 / 32, "index": 0} and out["gpu_budget_gb"] == 14.0

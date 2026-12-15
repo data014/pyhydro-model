@@ -324,7 +324,8 @@ def memory_budget(run_cfg) -> dict:
     budget = min(run_cfg.gpu_max_gb * GB, free - run_cfg.gpu_reserve_gb * GB)
     if budget <= 0:
         raise SystemExit(f"only {free / GB:.1f} GB of GPU memory free; {run_cfg.gpu_reserve_gb:g} GB must stay free")
-    torch.cuda.set_per_process_memory_fraction(budget / total, DEVICE)
+    index = DEVICE.index if DEVICE.index is not None else torch.cuda.current_device()   # needs an index, not "cuda"
+    torch.cuda.set_per_process_memory_fraction(budget / total, index)
     print(f"GPU {torch.cuda.get_device_name(DEVICE)}: {free / GB:.1f} of {total / GB:.1f} GB free -> "
           f"this run may use {budget / GB:.1f} GB")
     return {"device": "cuda", "gpu_free_gb": round(free / GB, 2), "gpu_total_gb": round(total / GB, 2),

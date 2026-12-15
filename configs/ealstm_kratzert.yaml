@@ -69,8 +69,7 @@ lumped:
 # 3. Discretized (your approach): one node per mini-catchment, summed at the gauge -> forcings/, attributes/
 # ------------------------------------------------------------------------------------------------
 discretized:
-  memory: {gpu_reserve_gb: 1.0, gpu_max_gb: 32.0, ram_reserve_gb: 2.0}   # whole GPU: all free memory but 1 GB
-  # (the run replaces the server's 16 GB [gpu-cap]; on a shared GPU pass --gpu-max-gb 14)
+  memory: {gpu_reserve_gb: 2.0, gpu_max_gb: 14.0, ram_reserve_gb: 2.0}   # stay under the GPU server's 16 GB PyTorch cap
   ealstm:                          # EA-LSTM: statics -> input gate only
     dynamic: ["prcp(mm/day)", "tmax(C)", "tmin(C)", "pet(mm/day)"]
     static:

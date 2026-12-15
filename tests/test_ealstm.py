@@ -131,7 +131,7 @@ def test_flags_override_the_yaml_and_name_the_outputs():
     assert lumped.run_dir.name == "regional_ealstm_lumped_t"
     assert lumped.metrics_path("LLSTM", "ens").name == "EALSTM-regional-lumped_metrics_ens.xlsx"
     _, mini = run_config(Discretized, [*args, "--gpu-max-gb", "8"])
-    assert mini.gpu_max_gb == 8 and mini.gpu_reserve_gb == 1 and mini.epochs == 2
+    assert mini.gpu_max_gb == 8 and mini.gpu_reserve_gb == 2 and mini.epochs == 2
     assert mini.run_dir.name == "regional_ealstm_discretized_t"
     assert mini.metrics_path("DLSTM", "seeds").name == "EALSTM-regional-discretized_metrics_seeds.xlsx"
     assert RegionRunConfig.model_class is RegionDLSTMRunConfig.model_class is DiscretizedLSTM

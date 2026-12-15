@@ -31,7 +31,7 @@ run:
   dropout: 0.4
   weight_decay: 0.0                # Adam
   eval_every: 5
-  seeds: [1, 2, 3, 4, 5, 6, 7, 8]
+  seeds: [1, 2, 3, 4, 5]
   loss: nse_star                   # eps 0.1
   run_tag: kratzert
 
@@ -69,7 +69,7 @@ lumped:
 # 3. Discretized (your approach): one node per mini-catchment, summed at the gauge -> forcings/, attributes/
 # ------------------------------------------------------------------------------------------------
 discretized:
-  memory: {gpu_reserve_gb: 2.0, gpu_max_gb: 14.0, ram_reserve_gb: 2.0}   # stay under the GPU server's 16 GB PyTorch cap
+  memory: {gpu_reserve_gb: 1.0, gpu_max_gb: 15.0, ram_reserve_gb: 1.0}   # stay under the GPU server's 16 GB PyTorch cap
   ealstm:                          # EA-LSTM: statics -> input gate only
     dynamic: ["prcp(mm/day)", "tmax(C)", "tmin(C)", "pet(mm/day)"]
     static:

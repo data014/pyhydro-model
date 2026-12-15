@@ -11,7 +11,7 @@ Companion to [lstm_variants.md](lstm_variants.md).
      single gauge label can't, so it directly addresses the DLSTM identifiability problem;
   2. **a target for MC-LSTM's "trash" (evaporation) cell**;
   3. **Penman potential evaporation Ep** to replace the temperature-only Hargreaves PET;
-  4. **a P − E − Q closure check** that explains the runoff ratios above 1.
+  4. **a P − E − Q closure check** that tests whether missing rain causes the runoff ratios above 1.
 - **Three caveats decide how it can be used:**
   1. GLEAM is a model output, driven by **MSWEP rainfall, not IMD**;
   2. irrigation is not modelled explicitly, and the Krishna is heavily irrigated;
@@ -93,7 +93,7 @@ Sources: GLEAM4 readme (v4.1, ICDC copy), Zenodo record 10.5281/zenodo.14724263 
 | **Per-mini E as an auxiliary label** | DLSTM, MC-LSTM-DLSTM, Tree-LSTM | Second output head per mini, Ê_i; loss = NSE(Q_gauge) + λ · Σ_i NSE(E_i) | The gauge label fixes only the **sum** of mini runoff. E at every mini constrains how rain is **split** between flow and evaporation, inside the catchment. That is the identifiability gap in `research_review.md` §3 and paper idea P2 | Little change in outlet NSE. Much more plausible internal partitioning. Ouyang et al. (2025, WRR), with streamflow and ET in one LSTM on CAMELS-US: streamflow NSE unchanged, but better skill on soil moisture, a variable not used in training |
 | **Trash-cell target** | MC-LSTM, δHBV | Loss term on (trash-cell outflow − E_GLEAM). In δHBV, on the model's AET | Turns the loss cell into a named, checkable flux. The figure "trash cell vs GLEAM E" plays the role of the paper's snow-cell figure | Better PBIAS and low-flow behaviour if GLEAM E is reasonable; worse fit at irrigated gauges, which is informative too |
 | **Ep in place of Hargreaves PET** | all | Swap the `pet` input; recompute `aridity` from Ep | Hargreaves ignores radiation, humidity and wind, which change strongly across the monsoon | Small gain; a cleaner aridity static |
-| **Water-balance closure** | diagnosis (all) | Per gauge, long-term P_IMD − Q − E_GLEAM, and the same with P_MSWEP | Explains runoff ratios > 1 (Samdoli 1.34, Terwad 1.09, Warunji 1.07) as rainfall undercatch. Goteti & Famiglietti (2024, HESS) found such spurious imbalances across 242 Indian watersheds and attributed them mainly to rainfall uncertainty | Gives a **prior for MC-LSTM's rain multiplier α**, and a list of gauges whose forcing can't close the balance |
+| **Water-balance closure** | diagnosis (all) | Per gauge, long-term P_IMD − Q − E_GLEAM, and the same with P_MSWEP | Tests whether runoff ratios > 1 (Samdoli 1.21, Warunji 1.09, Terwad 1.05) come from rainfall undercatch. Goteti & Famiglietti (2024, HESS) found such spurious imbalances across 242 Indian watersheds and attributed them mainly to rainfall uncertainty | Gives a **prior for MC-LSTM's rain multiplier α**, and a list of gauges whose forcing can't close the balance |
 | **Statics from GLEAM** | EA-LSTM, regional | Long-term E/P, Ep-based aridity, mean SMrz, seasonal S (training years only) | Water-availability attributes that don't come from the discharge record, so no target leakage (unlike `hydro`) | Better catchment embeddings; easy to interpret |
 | **SMrz as dynamic input** | all, as **one ablation** | Extra input | Gives the model a soil-water state; it acts as a second rainfall source (MSWEP) with memory | Probably a gain, but report it separately: it is no longer a forcing-only model |
 
@@ -117,12 +117,12 @@ Coverage is checked against your 1985–2005 record. ✔ = full, ◐ = partial, 
 | 2 | **CWC National Register of Large Dams (NRLD)** | all large dams in India: year, storage, purpose | static (year built) | per dam | ✔ | EA-LSTM statics, MC-LSTM | GRanD misses many Indian dams; better `DOR`, `n_dams`, and dams built during 1985–2005 |
 | 3 | **MSWEP v2.8** | merged gauge + satellite + reanalysis rainfall | 1979– | 0.1°, 3-hourly | ✔ | MC-LSTM (mass input), δHBV, all | Rainfall consistent with GLEAM. A second rainfall input helps LSTMs (Kratzert et al. 2021, HESS 25, 2685). Test whether it closes the balance at the Western Ghats gauges. Free for non-commercial use |
 | 4 | **CHIRPS v2** | gauge + satellite rainfall | 1981– | 0.05°, daily | ✔ | same as 3 | Open licence; finer grid for the Ghats rainfall gradient |
-| 5 | **Historical Irrigation Dataset (Siebert et al. 2015)** and **FAO GMIA v5** | area equipped for irrigation | 1900–2005 (HID, 5-yearly); ~2005 (GMIA) | 5′ | ✔ | all (statics / slow dynamic) | Explains the over-prediction in the test decade as irrigation expanding |
+| 5 | **Historical Irrigation Dataset (Siebert et al. 2015)** and **FAO GMIA v5** | area equipped for irrigation | 1900–2005 (HID, snapshots; check the time step); ~2005 (GMIA) | 5′ | ✔ | all (statics / slow dynamic) | Explains the over-prediction in the test decade as irrigation expanding |
 | 6 | **ICRISAT District Level Database** | annual irrigated area by source (canal, tank, well), cropping | 1966–2017 | district | ✔ | regional, EA-LSTM | Annual, India-specific, separates groundwater from canal irrigation |
 | 7 | **CAMELS-IND** (already in `data_ingestion`) | forcing, statics, discharge for Indian catchments | 1980– | catchment | ✔ | **EA-LSTM**, regional, MC-LSTM regional | EA-LSTM needs many diverse catchments; 30 are too few to learn a catchment embedding. Use its catchments for pre-training or pooling |
 | 8 | **MSWX** or **ERA5-Land** | radiation, humidity, wind, temperature | 1979– / 1950– | 0.1° | ✔ | all | Raw drivers instead of only GLEAM's Ep; IMD temperature is 1° |
 | 9 | **GIMMS NDVI (3g / 4g)** or **GLASS LAI** | vegetation dynamics | 1981/1982– | ~8 km / 0.05° | ✔ | all (dynamic input) | Cropping intensity over time; the same series in both periods, unlike MODIS |
-| 10 | **ESA CCI Land Cover** | annual land cover | 1992–2020 | 300 m | ◐ (from 1992) | statics per period | Your land cover is ESA WorldCover 2021 only: land use after the test decade |
+| 10 | **ESA CCI Land Cover** | annual land cover | 1992–2022 | 300 m | ◐ (from 1992) | statics per period | Your land cover is ESA WorldCover 2021 only: land use after the test decade |
 | 11 | **CGWB groundwater levels** (India-WRIS) | well levels, quarterly | varies; check coverage | wells | ◐ | regional, diagnosis | Groundwater decline is a likely cause of falling baseflow after 1995 |
 | 12 | **More CWC / India-WRIS discharge at nested gauges** | labels at inner points | as available | gauge | ◐ | **Tree-LSTM**, nested-label DLSTM | Tree-LSTM is identifiable only with inner labels |
 | 13 | MERIT Hydro / GRWL | river width, flow direction, channel attributes | static | 90 m / 30 m | ✔ | Tree-LSTM routing statics | Per-reach statics for learned routing; low priority |
@@ -164,8 +164,9 @@ Coverage is checked against your 1985–2005 record. ✔ = full, ◐ = partial, 
   meteorological data sets with deep learning for rainfall–runoff modeling. *HESS* 25, 2685–2703.
 - Miralles, D. G., et al. (2025). GLEAM4: global land evaporation and soil moisture dataset at 0.1° resolution
   from 1980 to near present. *Scientific Data*. doi:10.1038/s41597-025-04610-y
-- Ouyang, W., et al. (2025). Multi-task LSTM for streamflow and evapotranspiration on CAMELS. *Water Resources
-  Research* (see also the Eos highlight "Deep learning goes multi-tasking").
+- Ouyang, Gu, Ye, Liu, Zhang (2025). Exploring hydrological variable interconnections and enhancing
+  predictions for data-limited basins through multi-task learning. *Water Resources Research* 61, e2023WR036593.
+  doi:10.1029/2023WR036593. The scores quoted above are from its preprint.
 - Sadler, J. M., Appling, A. P., Read, J. S., Oliver, S. K., Jia, X., Zwart, J. A., Kumar, V. (2022). Multi-task
   deep learning of daily streamflow and water temperature. *Water Resources Research* 58.
 - Siebert, S., et al. (2015). A global data set of the extent of irrigated land from 1900 to 2005. *HESS* 19,

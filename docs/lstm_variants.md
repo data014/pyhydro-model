@@ -28,7 +28,8 @@ setting?
   alternative (δHBV) to MC-LSTM.
 
 The figures in this note are taken from the original papers (sources under each figure). The data each model
-needs, and whether GLEAM4 is usable, are in [datasets_for_variants.md](datasets_for_variants.md).
+needs, and whether GLEAM4 is usable, are in [datasets_for_variants.md](datasets_for_variants.md). Everything is compiled,
+with plots, in [lstm_models.html](lstm_models.html).
 
 ---
 
@@ -42,9 +43,9 @@ These numbers decide what each variant can fix. They come from
 |---|---|---|
 | The regional model is worse than local models | median test NSE 0.45 regional vs 0.48 local LLSTM vs 0.51 local DLSTM; regional worse on 24 of 30 gauges | **EA-LSTM** (and statics in general): the regional model has no way to tell gauges apart |
 | Local models over-predict the test decade | median test PBIAS +21.5 % (LLSTM), over-prediction at 25 of 30 gauges | **MC-LSTM** limits volume, but cannot fix abstractions it has no data on |
-| Regulation dominates the errors | DOR > 0.5 at 14 of 30 gauges, about −0.3 NSE for those gauges | **none of the three**: needs regulation statics or reservoir inputs (§5) |
+| Regulation dominates the errors | DOR > 0.5 at 14 of 30 gauges, about −0.3 NSE against wet, lightly regulated gauges. Dry gauges without dams also score low (median 0.38 without any dam) | **none of the three**: needs regulation statics or reservoir inputs (§5) |
 | DLSTM beats LLSTM only slightly | +0.02 median NSE, p = 0.052 | **Tree-LSTM** is the next step up from DLSTM's plain sum, but only with more labels |
-| Some gauges have more flow than rain | runoff ratio 1.34 (Samdoli), 1.09 (Terwad), 1.07 (Warunji) | a **trap for MC-LSTM** (§3.4) |
+| Some gauges have more flow than rain | runoff ratio 1.21 (Samdoli), 1.09 (Warunji), 1.05 (Terwad), complete water years 1985–2005 | a **trap for MC-LSTM** (§3.4) |
 
 ---
 
@@ -100,9 +101,9 @@ interpretability result).
 | Statics | a **small** set, 10–15: area, mean slope, elevation, aridity, p_mean, pet_mean, sand/clay, available water, forest and cropland share, permeability, **DOR, n_dams or total storage** | With only 30 catchments a large static set overfits: the gate can memorise 30 identities. Regulation attributes are the most important ones here |
 | Statics scaling | global (over all gauges), never per gauge | A per-gauge scaled static is meaningless across gauges (the HydroTreeNet failure noted in `research_review.md` §8.1) |
 | Do **not** use | `hydro` attributes (q_mean, runoff_ratio, bfi …) | They are computed from the observed flow, including the test years: target leakage |
-| Control runs | (a) regional LLSTM, no statics (exists); (b) **regional LSTM + statics concatenated to the inputs**; (c) EA-LSTM | (b) vs (a) = value of statics; (c) vs (b) = value of the EA gating |
+| Control runs | (a) regional LLSTM, no statics (exists); (b) **regional LSTM + statics concatenated to the inputs** (run once on an older setup, median test NSE 0.34 → 0.41, better at 26 of 30 gauges: [regional_statics.md](presentation/regional_statics.md); repeat it on the current setup); (c) EA-LSTM | (b) vs (a) = value of statics; (c) vs (b) = value of the EA gating |
 | Extra test | leave-gauge-out (train on 29, predict the 30th) | The real advantage of an entity-aware model is ungauged prediction. With 30 gauges this is 30 folds, or use 5 folds of 6 |
-| Implementation | port `EALSTM` from NeuralHydrology (`neuralhydrology/modelzoo/ealstm.py`) into `src/model/` | Roughly 60 lines. It can't use cuDNN, so expect it to train 3–5 times slower than `nn.LSTM` |
+| Implementation | done, not trained yet: `src/model/ealstm.py`, settings in `configs/ealstm_kratzert.yaml`. Lumped: `python -m model.ea-lstm-lumped --basin 04 --variant ealstm`. Discretized: `python -m model.ea-lstm-discretized --basin 04 --variant ealstm` | It is an `nn.LSTM` with some weights fixed at 0, which gives exactly the EA-LSTM equations and can still use cuDNN. Kratzert's setup (270 days, dropout 0.4, his initialisation, linear output, 8 seeds, 16 attributes; 17 with travel time when discretized) with his three models, `--variant ealstm \| concat \| none`; `concat` is control (b) |
 
 **Expected outcome.** (b) should beat (a) clearly, because statics address the main weakness of the regional model.
 (c) is likely to be within seed noise of (b), as in the paper. EA-LSTM is worth reporting for its embedding (a map or
@@ -155,12 +156,13 @@ On 447 CAMELS-US basins (regional, with 27 statics as auxiliary inputs), 10-memb
 |---|---|---|---|
 | MC-LSTM | 0.744 | **−14.7** (best of all models, p = 0.025) | −24.7 |
 | LSTM | **0.763** | −15.7 | 36.3 |
-| best conceptual (mHM basin-calibrated) | 0.666 | −18.6 | 11.4 |
+| best conceptual (HBV, basin-calibrated) | 0.676 | −18.5 | 18.3 |
 
 So: **slightly lower NSE than an LSTM, better peaks, and different low-flow errors**. Frame et al. (2023,
 *Hydrological Processes*, "On strictly enforced mass conservation constraints for modelling the rainfall–runoff
-process") showed why the NSE is lower: if the forcing data has volume errors, a model that must conserve mass cannot
-correct for them. A plain LSTM can.
+process") tested the reason usually given, that a model which must conserve mass cannot correct volume errors in the
+forcing. Strict closure did lower skill, but it explains only a small part of the gap between deep learning and
+conceptual models.
 
 ### 3.3 How it fits this repository
 
@@ -174,12 +176,13 @@ correct for them. A plain LSTM can.
 
 | Gauge | Runoff ratio Q/P | DOR | Local LLSTM test NSE |
 |---|---|---|---|
-| Samdoli | **1.34** | 0.00 | 0.80 |
-| Terwad | **1.09** | 0.11 | 0.80 |
-| Warunji | **1.07** | 0.93 | 0.76 |
+| Samdoli | **1.21** | 0.00 | 0.80 |
+| Terwad | **1.05** | 0.11 | 0.80 |
+| Warunji | **1.09** | 0.93 | 0.76 |
 | Shimoga | 0.88 | 0.01 | 0.79 |
 
-These Western Ghats gauges have **more measured flow than IMD rainfall**. The 0.25° IMD grid misses part of the
+(Complete water years, June 1985 – May 2005.) The first three gauges have **more measured flow than IMD rainfall**, and
+Shimoga leaves little water for evaporation. The 0.25° IMD grid misses part of the
 orographic rain. An MC-LSTM fed raw IMD rain **cannot** reach these
 volumes, so it will fail on the gauges where every other model does best. Choose one of three fixes and state which:
 
@@ -257,7 +260,8 @@ at each gauge g:   Q_g[t] = head( h_root(g)[t] )
 *Figures: Moshe, Z., Metzger, A., Elidan, G., Kratzert, F., Nevo, S., El-Yaniv, R. (2020). HydroNets: Leveraging
 river structure for hydrologic modeling. ICLR workshop, https://arxiv.org/abs/2007.00595 (from the arXiv source).
 Top: each node combines its own inputs with the states of its upstream nodes. Bottom: the gauge tree in the Brahmaputra
-basin. Their tests were on Indian basins (Ganga, Brahmaputra).*
+basin. Their tests were on Indian basins (Ganga, Brahmaputra), but with linear sub-models, forecasting water levels from
+past levels, against a linear baseline. They do not show that a Tree-LSTM beats a DLSTM for discharge.*
 
 **Your DLSTM is a special case:** it replaces the Tree-LSTM step with `Q_g = Σ_i q_i · A_i / 86.4`. That is a fixed
 sum, with no learned interaction and no delay. A Tree-LSTM tests whether a **learned** combination along the river
@@ -271,9 +275,9 @@ adds skill.
 | Large catchments (> ~10,000 km²) | At a daily step, travel times under a day don't need learned routing. In Krishna only the large main-stem gauges qualify, and they are also the most regulated |
 | A held-out inner gauge for scoring | The honest test: train on some nested gauges, score at an inner gauge that was never a label |
 
-A candidate tree in Krishna is the upper Krishna chain: Warunji, Samdoli and Terwad upstream of Arjunwad and Kurundwad.
-These are among the best-modelled gauges, with little regulation except at Warunji. **Check the nesting with
-`upstream_mini_ids` in `gauges.csv` before you rely on it.**
+A candidate tree in Krishna is the upper Krishna, checked with `upstream_mini_ids` in `gauges.csv`: Koyna → Warunji →
+Arjunwad ← Samdoli, then Arjunwad and Terwad → Kurundwad → Huvinhedigi. All but Koyna are among the best-modelled gauges
+up to Kurundwad. Koyna and Warunji are regulated (DOR 2.23 and 0.93).
 
 ### 4.4 Recommended setup
 
@@ -295,9 +299,9 @@ Ranked by expected gain for this data. The first two are not new cells but they 
 | Rank | Model | Why it should help here | Effort |
 |---|---|---|---|
 | 1 | **Regional LSTM + statics (incl. DOR, storage), on more basins**: Krishna + Cauvery + Subernarekha, or the CAMELS-IND catchments | The regional model's gap comes from not being able to tell gauges apart, and from having only 30 gauges. Kratzert et al. (2024, *HESS* 28, 4187, "Never train a Long Short-Term Memory (LSTM) network on a single basin") show regional models with statics beat single-basin ones once the sample is large. This is also the control EA-LSTM needs | Low–medium: the regional loader exists |
-| 2 | **Reservoir information**: storage or release data from India-WRIS as dynamic inputs at the dam mini, or at least DOR/storage as statics. Also stratify every result by DOR | Regulation costs about 0.3 NSE on half the gauges. No cell type can infer dam operations from rainfall | Medium (data) |
+| 2 | **Reservoir information**: storage or release data from India-WRIS as dynamic inputs at the dam mini, or at least DOR/storage as statics. Also stratify every result by DOR | Gauges with DOR > 0.5 score about 0.3 NSE lower than wet, lightly regulated ones. No cell type can infer dam operations from rainfall | Medium (data) |
 | 3 | **EA-LSTM** (§2) | Interpretable catchment embedding; ungauged-basin test | Low |
-| 4 | **MC-LSTM** (§3), or a **differentiable hybrid (δHBV)**: an LSTM predicts the parameters of HBV for each catchment and day (Feng, Liu, Lawson, Shen 2022, *WRR* 58, e2022WR032404) | Both conserve mass. δHBV also has named states (soil water, groundwater) and a rain correction built in, so the runoff-ratio > 1 problem (§3.4) is handled the usual hydrological way. Accuracy is close to an LSTM's, and it often extrapolates better to dry or unseen conditions | MC-LSTM: medium. δHBV: medium–high |
+| 4 | **MC-LSTM** (§3), or a **differentiable hybrid (δHBV)**: an LSTM predicts the parameters of HBV for each catchment and day (Feng, Liu, Lawson, Shen 2022, *WRR* 58, e2022WR032404) | Both conserve mass. δHBV also has named states (soil water, groundwater). It uses the rain as given, so it needs the same rain multiplier as MC-LSTM (§3.4). Accuracy is close to an LSTM's (median NSE 0.715 against 0.72 on 671 US basins) | MC-LSTM: medium. δHBV: medium–high |
 | 5 | **Tree-LSTM / HydroNets** (§4) with nested labels | Only for inner-point prediction and large catchments | High |
 | — | Transformers, TCNs, Mamba/xLSTM | Published daily rainfall–runoff comparisons have not shown consistent gains over LSTM, and they would add a second variable to the study | Not recommended now |
 
@@ -331,7 +335,7 @@ Keep the design of `experiments.md` and change **one thing per run**:
 
 | Run | Model | Setting | Answers |
 |---|---|---|---|
-| R1 | Regional LSTM + statics (concat) | regional | value of statics (vs existing Regional-LLSTM) |
+| R1 | Regional LSTM + statics (concat), repeated on the current setup | regional | value of statics (vs existing Regional-LLSTM) |
 | R2 | Regional EA-LSTM | regional | value of EA gating (vs R1) |
 | R3 | R2 + LoRA on `W_i` per gauge | regional → fine-tuned | does re-embedding a gauge beat the current gate-wise LoRA? |
 | M1 | MC-LSTM | local LLSTM | conservation vs Local-LLSTM; PBIAS, peaks |

@@ -177,5 +177,10 @@ def test_memory_budget_passes_a_device_index(monkeypatch):
     monkeypatch.setattr(rd.torch.cuda, "get_device_name", lambda device=None: "fake GPU")
     monkeypatch.setattr(rd.torch.cuda, "set_per_process_memory_fraction",
                         lambda fraction, device: calls.update(fraction=fraction, index=_get_device_index(device)))
+    monkeypatch.setattr(rd.torch.cuda, "get_per_process_memory_fraction", lambda device=None: 1.0)
     out = rd.memory_budget(SimpleNamespace(gpu_max_gb=14.0, gpu_reserve_gb=2.0, ram_reserve_gb=2.0))
     assert calls == {"fraction": 14 / 32, "index": 0} and out["gpu_budget_gb"] == 14.0
+    # a cap already set (the GPU server's 16 GB) is never raised, whatever gpu_max_gb asks for
+    monkeypatch.setattr(rd.torch.cuda, "get_per_process_memory_fraction", lambda device=None: 0.5)
+    out = rd.memory_budget(SimpleNamespace(gpu_max_gb=32.0, gpu_reserve_gb=1.0, ram_reserve_gb=1.0))
+    assert calls["fraction"] == 0.5 and out["gpu_budget_gb"] == 16.0 and out["gpu_cap_before_gb"] == 16.0

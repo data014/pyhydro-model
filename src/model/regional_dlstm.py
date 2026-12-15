@@ -316,19 +316,22 @@ def plan_chunks(n_seqs, cap):
 
 
 def memory_budget(run_cfg) -> dict:
-    """GPU: cap this process at min(gpu_max_gb, free - gpu_reserve_gb) (call before anything goes to the GPU).
-    CPU: nothing to cap here; RAM is checked with ram_headroom."""
+    """GPU: cap this process at min(gpu_max_gb, free - gpu_reserve_gb, any cap already set, e.g. by the server)
+    (call before anything goes to the GPU). The cap is never raised. CPU: nothing to cap here; RAM is checked
+    with ram_headroom."""
     if DEVICE.type != "cuda":
         return {"device": "cpu", "ram_reserve_gb": run_cfg.ram_reserve_gb}
     free, total = torch.cuda.mem_get_info(DEVICE)
-    budget = min(run_cfg.gpu_max_gb * GB, free - run_cfg.gpu_reserve_gb * GB)
+    index = DEVICE.index if DEVICE.index is not None else torch.cuda.current_device()   # needs an index, not "cuda"
+    existing = torch.cuda.get_per_process_memory_fraction(index) * total                # 1.0 x total when unset
+    budget = min(run_cfg.gpu_max_gb * GB, free - run_cfg.gpu_reserve_gb * GB, existing)
     if budget <= 0:
         raise SystemExit(f"only {free / GB:.1f} GB of GPU memory free; {run_cfg.gpu_reserve_gb:g} GB must stay free")
-    index = DEVICE.index if DEVICE.index is not None else torch.cuda.current_device()   # needs an index, not "cuda"
     torch.cuda.set_per_process_memory_fraction(budget / total, index)
-    print(f"GPU {torch.cuda.get_device_name(DEVICE)}: {free / GB:.1f} of {total / GB:.1f} GB free -> "
-          f"this run may use {budget / GB:.1f} GB")
+    print(f"GPU {torch.cuda.get_device_name(DEVICE)}: {free / GB:.1f} of {total / GB:.1f} GB free, cap already set "
+          f"{existing / GB:.1f} GB -> this run may use {budget / GB:.1f} GB")
     return {"device": "cuda", "gpu_free_gb": round(free / GB, 2), "gpu_total_gb": round(total / GB, 2),
+            "gpu_cap_before_gb": round(existing / GB, 2),
             "gpu_budget_gb": round(budget / GB, 2), "gpu_reserve_gb": run_cfg.gpu_reserve_gb,
             "gpu_max_gb": run_cfg.gpu_max_gb, "ram_reserve_gb": run_cfg.ram_reserve_gb}
 

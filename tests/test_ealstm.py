@@ -131,7 +131,7 @@ def test_flags_override_the_yaml_and_name_the_outputs():
     assert lumped.run_dir.name == "regional_ealstm_lumped_t"
     assert lumped.metrics_path("LLSTM", "ens").name == "EALSTM-regional-lumped_metrics_ens.xlsx"
     _, mini = run_config(Discretized, [*args, "--gpu-max-gb", "8"])
-    assert mini.gpu_max_gb == 8 and mini.gpu_reserve_gb == 2 and mini.epochs == 2
+    assert mini.gpu_max_gb == 8 and mini.gpu_reserve_gb == 1 and mini.epochs == 2
     assert mini.run_dir.name == "regional_ealstm_discretized_t"
     assert mini.metrics_path("DLSTM", "seeds").name == "EALSTM-regional-discretized_metrics_seeds.xlsx"
     assert RegionRunConfig.model_class is RegionDLSTMRunConfig.model_class is DiscretizedLSTM
@@ -171,7 +171,7 @@ def test_kratzert_yaml_six_runs():
                 (270, .4, 256, 256, 30)
             assert cfg.lr_schedule == {1: 1e-3, 11: 5e-4, 21: 1e-4} and cfg.initial_forget_bias == 5
             assert cfg.output_activation == "linear" and cfg.outlier_action == "none" and run_cfg.init == "kratzert"
-            assert run_cfg.seeds == tuple(range(1, 9)) and run_cfg.loss == "nse_star"
+            assert run_cfg.seeds == tuple(range(1, 6)) and run_cfg.loss == "nse_star"
             assert run_cfg.run_dir.name == f"regional_{variant}_{approach}_kratzert"
             assert cfg.model_name == run_cfg.model_label
             assert cfg.model_name == {"ealstm": "EALSTM", "concat": "LSTM-static", "none": "LSTM"}[variant] \

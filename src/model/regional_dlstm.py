@@ -68,7 +68,8 @@ from .regional import (
     RegionRunConfig,
     RegionTarget,
     gauge_metrics,
-    nse_star_weights,
+    loss_weights,
+    pooled_yield,
     pair_windows,
     region_loss,
     region_rows,
@@ -257,17 +258,23 @@ def make_mini_tensors(stack, region, target, cfg) -> MiniInputs:
 # model, forward over (gauge, day) pairs, memory
 # ----------------------------------------------------------------------------------------------------------
 
-def build_region_dlstm(inputs, stack, region, target, cfg):
+def build_region_dlstm(inputs, stack, region, target, cfg, model_class=DiscretizedLSTM):
     """`model.build_model` over the rows: to_cms = A_row / 86.4; the output starts at the mean specific yield over
-    the gauges (mm/day), so every gauge starts near its training-mean flow."""
+    the gauges (mm/day), so every gauge starts near its training-mean flow. The linear head keeps PyTorch's start
+    (as Kratzert): about the pooled training mean."""
     assert cfg.gauge_aggregation == "area_weighted", "the regional DLSTM needs gauge_aggregation='area_weighted'"
-    model = DiscretizedLSTM(
+    gauge_to_cms = region.unit_area_km2 / 86.4
+    scale = pooled_yield(target, gauge_to_cms) if cfg.output_activation == "linear" else None
+    model = model_class(
         n_dynamic=inputs.dynamic_tensor.shape[-1], n_static=inputs.static_tensor.shape[-1],
         hidden_size=cfg.hidden_size, num_layers=cfg.num_layers, head_sizes=cfg.head_sizes, dropout=cfg.dropout,
         gauge_aggregation=cfg.gauge_aggregation, initial_forget_bias=cfg.initial_forget_bias,
         output_activation=cfg.output_activation,
-        unit_area_km2=stack.row_area_km2, catchment_area_km2=float(stack.row_area_km2.sum()))
-    gauge_to_cms = region.unit_area_km2 / 86.4
+        unit_area_km2=stack.row_area_km2, catchment_area_km2=float(stack.row_area_km2.sum()), output_scale=scale)
+    if scale is not None:
+        print(f"{sum(p.numel() for p in model.parameters()):,} parameters | linear head on q scaled by "
+              f"mean {scale[0]:.2f}, std {scale[1]:.2f} mm/day")
+        return model
     mean_yield = float(np.mean([np.mean(target.observed_cms[g, m]) / gauge_to_cms[g]
                                 for g, m in enumerate(target.split_masks["train"])]))
     with torch.no_grad():
@@ -287,11 +294,13 @@ def expand_pairs(gauges, offsets, counts):
 
 def pair_discharge(model, inputs, gauges, days):
     """Gauge discharge (m3/s) of the (gauge, day) pairs [B]: the sum of q_i A_i / 86.4 over the gauge's minis.
-    The sum runs over a padded [B, max_count] table (deterministic, unlike index_add on the GPU)."""
+    The sum runs over a padded [B, max_count] table (deterministic, unlike index_add on the GPU). A linear head
+    (Kratzert) is clipped at 0 on the gauge sum in eval mode, not mini by mini, so scoring sums what training summed."""
     rows, pair, within = expand_pairs(gauges, inputs.offsets, inputs.counts)
     x = pair_windows(inputs.dynamic_tensor, inputs.static_tensor, rows, days[pair], inputs.seq_length)
-    contribution = model.unit_yield(x) * model.to_cms[rows, 0]
-    return contribution.new_zeros(len(gauges), inputs.max_count).index_put((pair, within), contribution).sum(1)
+    contribution = model.unit_yield(x, clip=False) * model.to_cms[rows, 0]
+    total = contribution.new_zeros(len(gauges), inputs.max_count).index_put((pair, within), contribution).sum(1)
+    return total if model.training or model.output_activation != "linear" else total.clamp(min=0)
 
 
 def plan_chunks(n_seqs, cap):
@@ -464,10 +473,10 @@ def train_region_dlstm(run_cfg: RegionDLSTMRunConfig) -> pd.DataFrame:
     ram_headroom(run_cfg, "building the inputs")
     inputs = inputs.to(DEVICE)
     gauge_to_cms = data.unit_area_km2 / 86.4
-    weights = nse_star_weights(target, gauge_to_cms)
+    weights = loss_weights(target, gauge_to_cms, cfg.output_activation)
 
     seed_everything(run_cfg.seeds[0])                                # a throwaway model sizes the chunks
-    probe = build_region_dlstm(inputs, stack, data, target, cfg).to(DEVICE)
+    probe = build_region_dlstm(inputs, stack, data, target, cfg, run_cfg.model_class).to(DEVICE)
     chunk_seqs = chunk_size(run_cfg, probe, inputs, cfg, budget)
     del probe
     if DEVICE.type == "cuda":
@@ -522,7 +531,8 @@ def train_region_dlstm(run_cfg: RegionDLSTMRunConfig) -> pd.DataFrame:
         print(f"\n=== seed {seed} (s{i}) ===")
         try:
             seed_everything(seed)
-            model = build_region_dlstm(inputs, stack, data, target, replace(cfg, random_seed=seed))
+            model = build_region_dlstm(inputs, stack, data, target, replace(cfg, random_seed=seed),
+                                       run_cfg.model_class)
             model, history = fit_region_dlstm(model, inputs, target, cfg, run_cfg.epochs, weights, gauge_to_cms,
                                               run_cfg.loss, chunk_seqs)
         except Exception as error:

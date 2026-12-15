@@ -114,6 +114,7 @@ class RegionRunConfig(LocalRunConfig):
     loss: str = "nse_star"              # "nse_star" | "mae"
     inputs: str = "seq"                 # "seq" | "api" (see INPUT_VARIANTS and the module docstring)
     statics: bool = False               # True: STATIC_COLUMNS as static inputs; label -static, folder _static
+    model_class = DiscretizedLSTM       # not a setting (no annotation); the EA-LSTM runner replaces it (model.ealstm)
 
     def __post_init__(self):
         super().__post_init__()
@@ -153,7 +154,7 @@ class RegionData:
     dates: pd.DatetimeIndex
     split_of_day: np.ndarray            # [T], identical for every gauge
     dynamic_raw: np.ndarray             # [G, T, 3] forcing
-    static: np.ndarray                  # [G, Fs]: STATIC_COLUMNS with --statics, else [G, 0]
+    static: np.ndarray                  # [G, Fs]: STATIC_COLUMNS with --statics, else the gauge Config's statics
     static_names: list
     unit_area_km2: np.ndarray           # [G]
     catchment_area_km2: float           # sum of the areas: makes node g's to_cms = A_g / 86.4
@@ -214,8 +215,12 @@ def load_region(run_cfg: RegionRunConfig, gauge_ids):
     first = loaded[0][0]
     areas = np.array([d.catchment_area_km2 for d, _ in loaded])
     codes = [d.station_code for d, _ in loaded]
-    static, static_names = (region_statics(first.basin_dir, codes) if run_cfg.statics
-                            else (np.zeros((len(loaded), 0), "float32"), []))
+    if run_cfg.statics:
+        static, static_names = region_statics(first.basin_dir, codes)
+    else:                                                   # cfg.static_features of each gauge; none for the LLSTM
+        static, static_names = np.concatenate([d.static for d, _ in loaded]), list(first.static_names)
+        assert all(d.static_names == static_names for d, _ in loaded), \
+            "the gauges have different static columns (\"all\" skips columns with gaps): list the columns by name"
     region = RegionData(
         basin_dir=first.basin_dir, unit_ids=[d.station_code for d, _ in loaded],
         gauge_names=[d.gauge_name for d, _ in loaded], dates=first.dates, split_of_day=first.split_of_day,
@@ -242,6 +247,20 @@ def specific_yield_mm(cms, to_cms):
     return cms / to_cms
 
 
+def pooled_yield(target, to_cms) -> tuple[float, float]:
+    """(mean, std) of the specific discharge (mm/day) over every observed training (gauge, day) pair: the target
+    scaling of the linear head (Kratzert et al. 2019 scale the target with the mean and std over all basins)."""
+    q = np.concatenate([target.observed_cms[g, mask] / to_cms[g] for g, mask in enumerate(target.split_masks["train"])])
+    return float(q.mean()), float(q.std())
+
+
+def loss_weights(target, to_cms, output_activation):
+    """NSE* weights; for the linear head divided by std^2 of `pooled_yield`, so the loss equals Kratzert's, the
+    weighted squared error of the SCALED target."""
+    weights = nse_star_weights(target, to_cms)
+    return weights / pooled_yield(target, to_cms)[1] ** 2 if output_activation == "linear" else weights
+
+
 def nse_star_weights(target, to_cms):
     """[G] w_g = 1 / (std_g + 0.1)^2, std_g of gauge g's training specific discharge (mm/day)."""
     weights = []
@@ -258,17 +277,23 @@ def region_loss(name, predicted_mm, observed_mm, to_cms, weights):
     return ((predicted_mm - observed_mm) * to_cms).abs().mean()            # mae in m3/s
 
 
-def build_region_model(inputs, data, target, cfg):
+def build_region_model(inputs, data, target, cfg, model_class=DiscretizedLSTM):
     """`model.build_model` for a region: same architecture; the output starts at the mean specific yield
-    over the gauges (mm/day), not at one gauge's mean flow."""
+    over the gauges (mm/day), not at one gauge's mean flow. The linear head keeps PyTorch's start (as Kratzert):
+    about the pooled training mean."""
     assert cfg.gauge_aggregation == "area_weighted", "the regional model needs gauge_aggregation='area_weighted'"
-    model = DiscretizedLSTM(
+    to_cms = data.unit_area_km2 / 86.4
+    scale = pooled_yield(target, to_cms) if cfg.output_activation == "linear" else None
+    model = model_class(
         n_dynamic=inputs.dynamic_tensor.shape[-1], n_static=inputs.static_tensor.shape[-1],
         hidden_size=cfg.hidden_size, num_layers=cfg.num_layers, head_sizes=cfg.head_sizes, dropout=cfg.dropout,
         gauge_aggregation=cfg.gauge_aggregation, initial_forget_bias=cfg.initial_forget_bias,
         output_activation=cfg.output_activation,
-        unit_area_km2=data.unit_area_km2, catchment_area_km2=data.catchment_area_km2)
-    to_cms = model.to_cms.squeeze(-1).numpy()
+        unit_area_km2=data.unit_area_km2, catchment_area_km2=data.catchment_area_km2, output_scale=scale)
+    if scale is not None:
+        print(f"{sum(p.numel() for p in model.parameters()):,} parameters | linear head on q scaled by "
+              f"mean {scale[0]:.2f}, std {scale[1]:.2f} mm/day")
+        return model
     per_gauge = [np.mean(target.observed_cms[g, m]) / to_cms[g] for g, m in enumerate(target.split_masks["train"])]
     mean_yield = float(np.mean(per_gauge))
     with torch.no_grad():
@@ -383,7 +408,7 @@ def train_region(run_cfg: RegionRunConfig) -> pd.DataFrame:
     cfg = replace(run_cfg.gauge_config("LLSTM", data.unit_ids[0], run_cfg.seeds[0]), station_code="regional")
     inputs = make_tensors(data, target, cfg)
     to_cms = data.unit_area_km2 / 86.4
-    weights = nse_star_weights(target, to_cms)
+    weights = loss_weights(target, to_cms, cfg.output_activation)
     after_warmup = np.arange(data.n_days) >= cfg.warmup_days
     days = np.flatnonzero(np.isin(data.split_of_day, ["train", "test"]) & after_warmup)
     test_days = days[data.split_of_day[days] == "test"]
@@ -423,7 +448,7 @@ def train_region(run_cfg: RegionRunConfig) -> pd.DataFrame:
         print(f"\n=== seed {seed} (s{i}) ===")
         try:
             seed_everything(seed)
-            model = build_region_model(inputs, data, target, replace(cfg, random_seed=seed))
+            model = build_region_model(inputs, data, target, replace(cfg, random_seed=seed), run_cfg.model_class)
             model, history = fit_region(model, inputs, target, cfg, run_cfg.epochs, weights, run_cfg.loss)
         except Exception as error:
             print(f"FAILED seed {seed}: {error!r}")

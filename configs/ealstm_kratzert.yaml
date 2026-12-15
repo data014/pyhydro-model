@@ -1,0 +1,91 @@
+# Kratzert et al. (2019) EA-LSTM setup on the Krishna gauges, regional, with his three models; then the same three
+# discretized. Values from his code (github.com/kratzert/ealstm_regional_modeling: main.py, papercode/).
+# Model and YAML schema: src/model/ealstm.py.
+#
+#   python -m model.ea-lstm-lumped      --basin 04 --variant ealstm      # this file is the default (--config for another)
+#   python -m model.ea-lstm-discretized --basin 04 --variant ealstm
+#   --variant concat: LSTM, statics appended to the inputs | --variant none: LSTM without statics
+#   -> outputs/04_krishna/models/regional_<variant>_<lumped|discretized>_kratzert/
+#
+# Not as Kratzert (no data): 4 IMD inputs instead of 5 Daymet (no srad, vp); 16 of his 27 CAMELS attributes
+# (none for p_seasonality, frac_snow, lai, gvf, soil depth, porosity, conductivity; carbonate_rocks_frac is 0 everywhere).
+# The clim attributes average 1967-2025, so they overlap the test years (Kratzert's also overlapped his).
+
+# ------------------------------------------------------------------------------------------------
+# 1. Shared by all six runs
+# ------------------------------------------------------------------------------------------------
+model:
+  init: kratzert                   # orthogonal input weights, identity recurrent weights, biases 0 (forget gate 5)
+  output: linear                   # linear head on scaled discharge; negatives set to 0 when scored
+
+run:
+  start_date: "1985-06-01"
+  train_period: ["1985-06-01", "1995-05-31"]
+  test_period: ["1995-06-01", "2005-05-31"]
+  availability_threshold: 0.8
+  epochs: 30
+  batch_size: 256                  # (gauge, day) pairs per step
+  seq_length: 270
+  hidden_size: 256
+  num_layers: 1
+  dropout: 0.4
+  weight_decay: 0.0                # Adam
+  eval_every: 5
+  seeds: [1, 2, 3, 4, 5, 6, 7, 8]
+  loss: nse_star                   # eps 0.1
+  run_tag: kratzert
+
+config:
+  lr_schedule: {1: 1.0e-3, 11: 5.0e-4, 21: 1.0e-4}
+  initial_forget_bias: 5.0
+  gradient_clip_norm: 1.0
+  outlier_action: none             # Kratzert removed only missing / negative discharge
+
+# ------------------------------------------------------------------------------------------------
+# 2. Lumped (Kratzert's approach): one node per gauge watershed      -> gauges/forcings, gauges/attributes
+# ------------------------------------------------------------------------------------------------
+lumped:
+  ealstm:                          # EA-LSTM: statics -> input gate only
+    dynamic: ["prcp(mm/day)", "tmax(C)", "tmin(C)", "pet(mm/day)"]
+    static:
+      clim: [p_mean, pet_mean, aridity_p_pet, high_prec_freq, high_prec_dur, low_prec_freq, low_prec_dur]
+      topo: [elev_mean, slope_mean, area_km2]
+      land: [trees_frac]
+      soil: [soil_awc, sand_frac_top, silt_frac_top, clay_frac_top]
+      geol: [geol_permeability]
+  concat:                          # LSTM: statics appended to the inputs of every day
+    dynamic: ["prcp(mm/day)", "tmax(C)", "tmin(C)", "pet(mm/day)"]
+    static:
+      clim: [p_mean, pet_mean, aridity_p_pet, high_prec_freq, high_prec_dur, low_prec_freq, low_prec_dur]
+      topo: [elev_mean, slope_mean, area_km2]
+      land: [trees_frac]
+      soil: [soil_awc, sand_frac_top, silt_frac_top, clay_frac_top]
+      geol: [geol_permeability]
+  none:                            # LSTM: no statics
+    dynamic: ["prcp(mm/day)", "tmax(C)", "tmin(C)", "pet(mm/day)"]
+    static: {}
+
+# ------------------------------------------------------------------------------------------------
+# 3. Discretized (your approach): one node per mini-catchment, summed at the gauge -> forcings/, attributes/
+# ------------------------------------------------------------------------------------------------
+discretized:
+  memory: {gpu_reserve_gb: 2.0, gpu_max_gb: 28.0, ram_reserve_gb: 2.0}   # the RTX 5090 has 32 GB
+  ealstm:                          # EA-LSTM: statics -> input gate only
+    dynamic: ["prcp(mm/day)", "tmax(C)", "tmin(C)", "pet(mm/day)"]
+    static:
+      clim: [p_mean, pet_mean, aridity_p_pet, high_prec_freq, high_prec_dur, low_prec_freq, low_prec_dur]
+      topo: [elev_mean, slope_mean, area_km2, relative_travel_time]
+      land: [trees_frac]
+      soil: [soil_awc, sand_frac_top, silt_frac_top, clay_frac_top]
+      geol: [geol_permeability]
+  concat:                          # LSTM: statics appended to the inputs of every day
+    dynamic: ["prcp(mm/day)", "tmax(C)", "tmin(C)", "pet(mm/day)"]
+    static:
+      clim: [p_mean, pet_mean, aridity_p_pet, high_prec_freq, high_prec_dur, low_prec_freq, low_prec_dur]
+      topo: [elev_mean, slope_mean, area_km2, relative_travel_time]
+      land: [trees_frac]
+      soil: [soil_awc, sand_frac_top, silt_frac_top, clay_frac_top]
+      geol: [geol_permeability]
+  none:                            # LSTM: no statics
+    dynamic: ["prcp(mm/day)", "tmax(C)", "tmin(C)", "pet(mm/day)"]
+    static: {}

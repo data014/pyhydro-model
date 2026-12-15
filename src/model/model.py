@@ -10,7 +10,10 @@ Every (unit, target day) is one sequence of the LSTM's batch, one set of weights
 Linear layer by default (`head_sizes=[]`, as in Kratzert et al.); e.g. `[32]` inserts Linear H->32, ReLU.
 The output is `exp`, not softplus, because `h` is bounded to (-1, 1) by tanh: a linear head over it
 is bounded too and would cap the flood peaks. `z` is clamped at 10 only so a bad early step cannot
-overflow. `output_activation="softplus"` is kept as an ablation.
+overflow. `output_activation="softplus"` is kept as an ablation. `output_activation="linear"` (Kratzert et al. 2019)
+is a linear head on scaled specific discharge, q = mean + std * z with the pooled training mean and std
+(`output_scale`); it can go negative while training, and eval mode sets q < 0 to 0 (the regional DLSTM clips the gauge
+sum instead, `unit_yield(clip=False)`).
 The forget-gate bias starts at `initial_forget_bias` (default 5 as in Kratzert's code -> f = 0.993,
 memory half-life ~100 days; 3 -> f = 0.95, ~14 days).
 """
@@ -25,11 +28,16 @@ class DiscretizedLSTM(nn.Module):
 
     def __init__(self, n_dynamic, n_static, hidden_size, head_sizes, dropout,
                  gauge_aggregation, unit_area_km2, catchment_area_km2, initial_forget_bias=0.0,
-                 output_activation="exp", num_layers=1):
+                 output_activation="exp", num_layers=1, output_scale=None):
         super().__init__()
-        if output_activation not in ("exp", "softplus"):
+        if output_activation not in ("exp", "softplus", "linear"):
             raise ValueError(f"unknown output_activation {output_activation!r}")
         self.output_activation = output_activation
+        if output_activation == "linear":                       # (mean, std) of the training q, mm/day
+            if output_scale is None:
+                raise ValueError("output_activation='linear' needs output_scale=(mean, std)")
+            self.register_buffer("output_mean", torch.tensor(float(output_scale[0])))
+            self.register_buffer("output_std", torch.tensor(float(output_scale[1])))
         self.encoder = nn.LSTM(n_dynamic + n_static, hidden_size, num_layers=num_layers,
                                dropout=dropout if num_layers > 1 else 0.0, batch_first=True)
         if initial_forget_bias:
@@ -55,11 +63,15 @@ class DiscretizedLSTM(nn.Module):
             raise ValueError(f"unknown gauge_aggregation {gauge_aggregation!r}")
         self.register_buffer("to_cms", to_cms[:, None])      # [N, 1]
 
-    def unit_yield(self, x):
-        """x [S, L, Fd + Fs] (S independent sequences) -> local output q [S] >= 0, before the to_cms factor."""
+    def unit_yield(self, x, clip=True):
+        """x [S, L, Fd + Fs] (S independent sequences) -> local output q [S], before the to_cms factor.
+        q >= 0, except for the linear head while training or with clip=False."""
         h, _ = self.encoder(x)                                                   # [S, L, H]
         h = self.dropout(h[:, -1])                                               # last step only
         z = self.contribution_head(h).squeeze(-1)                                # [S]
+        if self.output_activation == "linear":
+            q = self.output_mean + self.output_std * z
+            return q if self.training or not clip else q.clamp(min=0)            # Kratzert: < 0 -> 0 when scored
         if self.output_activation == "exp":
             return torch.exp(z.clamp(max=10))                                    # >= 0, no ceiling
         return F.softplus(z)                                                     # >= 0, linear tail

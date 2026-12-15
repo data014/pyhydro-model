@@ -35,7 +35,9 @@ streams:
 
 partition:
   method: pfafstetter                # pfafstetter | reach
-  min_unit_area_km2: 15.0
+  # min_unit_area_km2: 15.0 # krishna-minis=614; IMD rain cell=715km2
+  # min_unit_area_km2: 100.0 # krishna-minis=450
+  min_unit_area_km2: 300.0 # krishna-minis=300
   pfafstetter:
     depth_mode: fixed                # fixed = always `depth`; adaptive = depth in [depth_min, depth_max] nearest target_unit_area_km2
     depth: 1                         # level 1: at most 9 units per parent (4 tributaries + 5 interbasins)
@@ -49,7 +51,7 @@ streamflow:
   qc_max_mm_per_day: 500
 
 output:
-  dir: outputs
+  dir: outputs_min300
 
 parts:                               # basins too large for RAM at 30 m: delineated sub-basin by sub-basin (parts.py)
   shapefile: ../data_ingestion/subbasin_cwc_shp/CWCSUBBASIN.shp   # CWC sub-basins (Basin_Code, Sub_Basin)

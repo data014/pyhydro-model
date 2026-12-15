@@ -81,6 +81,9 @@ class Config:
     weight_decay: float = 0.0           # AdamW; 0 = plain Adam, as Kratzert
     max_epochs: int = 40
     batch_size: int = 128               # target days (365-day windows) per optimiser step
+    # fixed-epoch runners: at most this many (unit, day) sequences per forward / backward pass; a larger batch is
+    # split into day-chunks whose gradients add up to the whole batch's (less memory). None = whole batch at once
+    max_train_sequences: int = None
     early_stop_patience: int = 30       # notebooks' fit() only (validation-driven)
     gradient_clip_norm: float = 1.0
     # fixed-epoch runners (local, regional): training NSE every N epochs and after the last; 0 = last only.

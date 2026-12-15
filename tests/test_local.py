@@ -246,3 +246,24 @@ def test_eval_every_scores_some_epochs_and_never_changes_the_weights():
     assert h1["train_nse"].notna().all() and h0["train_nse"].notna().tolist() == [False] * 6 + [True]
     for a, b in zip(every_epoch.state_dict().values(), last_only.state_dict().values()):
         assert torch.equal(a, b)                                      # bit-identical weights
+
+
+@pytest.mark.parametrize("limit", [1, 7, 12, 1000])
+def test_split_batches_give_the_whole_batch_gradient(limit):
+    """max_train_sequences only changes memory: the summed chunk gradients equal the whole batch's (no dropout)."""
+    from model.model import DiscretizedLSTM
+    from model.training import accumulate_gradients
+
+    torch.manual_seed(0)
+    n_units, n_days, length = 3, 40, 5
+    dynamic, static = torch.randn(n_units, n_days, 2), torch.randn(n_units, 2)
+    target, batch = torch.rand(n_days) * 10, torch.arange(10, 27)
+    model = DiscretizedLSTM(2, 2, 8, [], 0.0, "area_weighted", [1.0, 2.0, 3.0], 6.0)
+
+    def gradient(max_sequences):
+        model.zero_grad()
+        cfg = SimpleNamespace(seq_length=length, max_train_sequences=max_sequences)
+        accumulate_gradients(model, dynamic, static, target, batch, cfg, lambda q, o, m: ((q - o) ** 2 * m).sum() / m.sum())
+        return torch.cat([p.grad.ravel().clone() for p in model.parameters()])
+
+    assert torch.allclose(gradient(limit), gradient(None), rtol=1e-4, atol=1e-6)

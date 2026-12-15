@@ -352,7 +352,10 @@ def _run_basin(cfg, binp, paths, poly_ll, grid, gates, save_rasters, info, part=
 
     soil_tab = attributes.smu_table(pd.read_csv(binp.soil_layers))
     smu, smu_nd = _read(paths.raster("soil_smu"))
-    hsg = attributes.smu_lookup(smu, smu_nd, soil_tab["hsg_dom"], fill=0).astype("uint8")
+    hsg_map = attributes.smu_lookup_map(smu, smu_nd, soil_tab["hsg_dom"], fill=0)
+    hsg = np.empty(smu.shape, dtype="uint8")
+    for i in range(0, smu.shape[0], 1000):  # by rows: the whole lookup takes 16 B a cell (10 GB for 04 Krishna)
+        hsg[i:i + 1000] = hsg_map[i:i + 1000]
     lc = cfg.land
     lulc, lulc_nd = _read(paths.raster("lulc"))
     cn_table = attributes.load_cn_table(lc.cn_table)

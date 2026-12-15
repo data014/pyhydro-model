@@ -50,17 +50,18 @@ class Zones:
         self.counts[0] = self.lab.size
 
     CHUNK = 50_000_000  # cells per block in mean / fractions: bounds their temporaries at ~1 GB
+    SORT_CHUNK = 10_000_000  # cells per block in order_stats (its argsort index takes 8 B a cell)
 
     def values(self, arr: np.ndarray) -> np.ndarray:
         assert arr.shape == self.shape, f"raster {arr.shape} != label grid {self.shape}"
         return arr.ravel()[self.sel]
 
-    def _blocks(self, arr: np.ndarray):
+    def _blocks(self, arr: np.ndarray, chunk: int | None = None):
         """(labels, values) of the labelled cells in cell order, a block of rows at a time, so a basin-sized
         raster is never copied whole (04 Krishna: 0.29 G cells, 2.3 GB per float64 copy)."""
         assert arr.shape == self.shape, f"raster {arr.shape} != label grid {self.shape}"
         sel = self.sel.reshape(self.shape)
-        step = max(1, self.CHUNK // max(1, int(np.prod(self.shape[1:], dtype="int64"))))
+        step = max(1, (chunk or self.CHUNK) // max(1, int(np.prod(self.shape[1:], dtype="int64"))))
         j = 0
         for r in range(0, self.shape[0], step):
             v = arr[r:r + step][sel[r:r + step]]
@@ -85,40 +86,42 @@ class Zones:
             return np.where(c > 0, s / c, np.nan)
 
     def order_stats(self, arr: np.ndarray) -> dict[str, np.ndarray]:
-        """min, median, max over finite cells (one sort; a single zone uses O(N) selection instead).
+        """min, median, max over finite cells (one sort per zone; a single zone uses O(N) selection instead).
 
-        Sorts the raster in its own dtype with int32 labels, and casts only the picked cells to float64
-        before any arithmetic, so the result equals a float64 sort while a 0.3 G-cell basin (04 Krishna)
-        needs about a third of the memory."""
+        The finite cells are dealt into one buffer grouped by zone, a block at a time, and each zone's slice is
+        sorted in place. So the peak is one copy of the labelled cells in the raster's own dtype (04 Krishna:
+        1.2 GB), without the int64 index and label copies of a whole-basin lexsort (6 GB). Only the picked
+        cells are cast to float64, so the result equals a float64 sort."""
         if self.n == 1:
             return self._order_stats_one(self.values(arr))
-        v = self.values(arr)
-        if v.dtype.kind not in "fiub":
-            v = v.astype("float64")
-        lab = self.lab
-        if v.dtype.kind == "f":
-            ok = np.isfinite(v)
-            lab, v = lab[ok], v[ok]
-            del ok
-        cnt = np.bincount(lab, minlength=self.n + 1)
-        order = np.lexsort((v, lab))
-        del lab
-        v = v[order]
-        del order
+        dtype = arr.dtype if arr.dtype.kind in "fiub" else np.dtype("float64")
+        cnt = np.zeros(self.n + 1, dtype="int64")
+        for lab, v in self._blocks(arr, self.SORT_CHUNK):
+            cnt += np.bincount(lab[np.isfinite(v)] if dtype.kind == "f" else lab, minlength=self.n + 1)
         start = np.concatenate([[0], np.cumsum(cnt)[:-1]])
+        buf, at = np.empty(int(cnt.sum()), dtype=dtype), start.copy()  # at: each zone's next free position
+        for lab, v in self._blocks(arr, self.SORT_CHUNK):
+            if dtype.kind == "f":
+                ok = np.isfinite(v)
+                lab, v = lab[ok], v[ok]
+            v = v[np.argsort(lab, kind="stable")]
+            c = np.bincount(lab, minlength=self.n + 1)
+            j = 0
+            for u in np.flatnonzero(c):
+                buf[at[u]:at[u] + c[u]] = v[j:j + c[u]]
+                at[u] += c[u]
+                j += c[u]
         out = {k: np.full(self.n + 1, np.nan) for k in ("min", "median", "max")}
-        has = cnt > 0
-        has[0] = False
-        st, ct = start[has], cnt[has]
-        f64 = lambda i: v[i].astype("float64")  # noqa: E731
-        out["min"][has] = f64(st)
-        out["max"][has] = f64(st + ct - 1)
-        out["median"][has] = (f64(st + (ct - 1) // 2) + f64(st + ct // 2)) / 2.0
-        if v.size:
-            lo, hi = (v.size - 1) // 2, v.size // 2
-            p = np.partition(v, [lo, hi]) if v.size > 1 else v
-            out["min"][0], out["max"][0] = float(v.min()), float(v.max())
-            out["median"][0] = (float(p[lo]) + float(p[hi])) / 2.0
+        for u in np.flatnonzero(cnt):
+            z = buf[start[u]:start[u] + cnt[u]]
+            z.sort()
+            out["min"][u], out["max"][u] = float(z[0]), float(z[-1])
+            out["median"][u] = (float(z[(z.size - 1) // 2]) + float(z[z.size // 2])) / 2.0
+        if buf.size:  # zone 0 = every labelled cell
+            lo, hi = (buf.size - 1) // 2, buf.size // 2
+            out["min"][0], out["max"][0] = np.nanmin(out["min"][1:]), np.nanmax(out["max"][1:])
+            buf.partition([lo, hi])
+            out["median"][0] = (float(buf[lo]) + float(buf[hi])) / 2.0
         return out
 
     @staticmethod

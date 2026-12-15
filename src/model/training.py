@@ -165,6 +165,19 @@ def fit(model, inputs, data, target, cfg):
     return model, pd.DataFrame(history)
 
 
+def accumulate_gradients(model, dynamic, static, target_cms, batch, cfg, loss_function):
+    """Backward pass of one batch of target days, in day-chunks of at most `cfg.max_train_sequences` (unit, day)
+    sequences. Each chunk's mean loss is weighted by its share of the days, so the summed gradient is the whole
+    batch's (dropout masks are drawn per chunk)."""
+    limit = cfg.max_train_sequences
+    chunk_days = len(batch) if limit is None else max(1, limit // dynamic.shape[0])
+    for days in batch.split(chunk_days):
+        q_gauge, _ = model(windows(dynamic, days, cfg.seq_length), static)
+        observed = target_cms[days]
+        loss = loss_function(q_gauge, observed, torch.ones_like(observed))
+        (loss * (len(days) / len(batch))).backward()
+
+
 def fit_fixed_epochs(model, inputs, target, cfg, epochs, verbose=True):
     """Train for exactly `epochs` epochs with no validation set; returns (final-epoch model, history).
 
@@ -195,11 +208,8 @@ def fit_fixed_epochs(model, inputs, target, cfg, epochs, verbose=True):
         set_lr(optimizer, lr)
         model.train()
         for batch in train_days[torch.randperm(len(train_days)).to(DEVICE)].split(cfg.batch_size):
-            q_gauge, _ = model(windows(dynamic, batch, cfg.seq_length), static)
-            observed = target_cms[batch]
             optimizer.zero_grad()
-            loss = loss_function(q_gauge, observed, torch.ones_like(observed))
-            loss.backward()
+            accumulate_gradients(model, dynamic, static, target_cms, batch, cfg, loss_function)
             nn.utils.clip_grad_norm_(model.parameters(), cfg.gradient_clip_norm)
             optimizer.step()
 

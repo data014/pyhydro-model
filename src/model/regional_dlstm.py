@@ -450,8 +450,21 @@ def fit_region_dlstm(model, inputs, target, cfg, epochs, weights, gauge_to_cms, 
                         "lr": optimizer.param_groups[0]["lr"], "seconds": round(time.time() - start_time, 1)})
         nse_text = ("(not scored)" if np.isnan(scored["median_train_nse"]) else
                     f"train NSE median {scored['median_train_nse']:6.3f}, mean {scored['mean_train_nse']:6.3f}")
-        print(f"  epoch {epoch:3d} | loss {history[-1]['loss']:8.4f} | {nse_text} | {time.time() - start_time:5.0f}s")
+        print(f"  epoch {epoch:3d} | loss {history[-1]['loss']:8.4f} | {nse_text} | {time.time() - start_time:5.0f}s"
+              f"{gpu_use_text()}")
     return model, pd.DataFrame(history)
+
+
+def gpu_use_text() -> str:
+    """' | GPU: this run <peak reserved> GB (cap <cap>), card <used> of <total> GB': this run's own memory (what the
+    cap limits) next to the whole card's, which also counts other processes and CUDA's own context."""
+    if DEVICE.type != "cuda":
+        return ""
+    free, total = torch.cuda.mem_get_info(DEVICE)
+    index = DEVICE.index if DEVICE.index is not None else torch.cuda.current_device()
+    cap = torch.cuda.get_per_process_memory_fraction(index) * total
+    return (f" | GPU: this run {torch.cuda.max_memory_reserved(DEVICE) / GB:.1f} GB (cap {cap / GB:.1f}), "
+            f"card {(total - free) / GB:.1f} of {total / GB:.1f} GB")
 
 
 # ----------------------------------------------------------------------------------------------------------

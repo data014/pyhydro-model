@@ -184,3 +184,15 @@ def test_memory_budget_passes_a_device_index(monkeypatch):
     monkeypatch.setattr(rd.torch.cuda, "get_per_process_memory_fraction", lambda device=None: 0.5)
     out = rd.memory_budget(SimpleNamespace(gpu_max_gb=32.0, gpu_reserve_gb=1.0, ram_reserve_gb=1.0))
     assert calls["fraction"] == 0.5 and out["gpu_budget_gb"] == 16.0 and out["gpu_cap_before_gb"] == 16.0
+
+
+def test_gpu_use_text_shows_this_run_and_the_card(monkeypatch):
+    import model.regional_dlstm as rd
+
+    assert rd.gpu_use_text() == "" or rd.DEVICE.type == "cuda"
+    monkeypatch.setattr(rd, "DEVICE", rd.torch.device("cuda"))
+    monkeypatch.setattr(rd.torch.cuda, "mem_get_info", lambda device=None: (2 * rd.GB, 32 * rd.GB))
+    monkeypatch.setattr(rd.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(rd.torch.cuda, "get_per_process_memory_fraction", lambda device=None: 15 / 32)
+    monkeypatch.setattr(rd.torch.cuda, "max_memory_reserved", lambda device=None: 14.5 * rd.GB)
+    assert rd.gpu_use_text() == " | GPU: this run 14.5 GB (cap 15.0), card 30.0 of 32.0 GB"

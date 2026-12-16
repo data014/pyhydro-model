@@ -5,11 +5,11 @@
 #   python -m model.ea-lstm-lumped      --basin 04 --variant ealstm      # this file is the default (--config for another)
 #   python -m model.ea-lstm-discretized --basin 04 --variant ealstm
 #   --variant concat: LSTM, statics appended to the inputs | --variant none: LSTM without statics
-#   -> outputs/04_krishna/models/regional_<variant>_<lumped|discretized>_kratzert/
+#   -> outputs/04_krishna/models/regional_<variant>_<lumped|discretized>_kratzert_noclim/
 #
-# Not as Kratzert (no data): 4 IMD inputs instead of 5 Daymet (no srad, vp); 16 of his 27 CAMELS attributes
-# (none for p_seasonality, frac_snow, lai, gvf, soil depth, porosity, conductivity; carbonate_rocks_frac is 0 everywhere).
-# The clim attributes average 1967-2025, so they overlap the test years (Kratzert's also overlapped his).
+# Not as Kratzert: 4 IMD inputs instead of 5 Daymet (no srad, vp). Statics: no clim group. The clim attributes
+# average 1967-2025, so they would carry the test years (1995-2005) into training: left out. Only attributes
+# fixed in time remain (terrain, land cover, soil, geology). longest_flowpath_km is left out (r 0.93 with area).
 
 # ------------------------------------------------------------------------------------------------
 # 1. Shared by all six runs
@@ -33,7 +33,7 @@ run:
   eval_every: 5
   seeds: [1, 2, 3, 4, 5]
   loss: nse_star                   # eps 0.1
-  run_tag: kratzert
+  run_tag: kratzert_noclim         # kratzert = the earlier runs with the clim statics
 
 config:
   lr_schedule: {1: 1.0e-3, 11: 5.0e-4, 21: 1.0e-4}
@@ -48,17 +48,15 @@ lumped:
   ealstm:                          # EA-LSTM: statics -> input gate only
     dynamic: ["prcp(mm/day)", "tmax(C)", "tmin(C)", "pet(mm/day)"]
     static:
-      clim: [p_mean, pet_mean, aridity_p_pet, high_prec_freq, high_prec_dur, low_prec_freq, low_prec_dur]
-      topo: [elev_mean, slope_mean, area_km2]
-      land: [trees_frac]
+      topo: [area_km2, elev_mean, slope_mean, drainage_density]
+      land: [trees_frac, curve_number]
       soil: [soil_awc, sand_frac_top, silt_frac_top, clay_frac_top]
       geol: [geol_permeability]
   concat:                          # LSTM: statics appended to the inputs of every day
     dynamic: ["prcp(mm/day)", "tmax(C)", "tmin(C)", "pet(mm/day)"]
     static:
-      clim: [p_mean, pet_mean, aridity_p_pet, high_prec_freq, high_prec_dur, low_prec_freq, low_prec_dur]
-      topo: [elev_mean, slope_mean, area_km2]
-      land: [trees_frac]
+      topo: [area_km2, elev_mean, slope_mean, drainage_density]
+      land: [trees_frac, curve_number]
       soil: [soil_awc, sand_frac_top, silt_frac_top, clay_frac_top]
       geol: [geol_permeability]
   none:                            # LSTM: no statics
@@ -73,17 +71,15 @@ discretized:
   ealstm:                          # EA-LSTM: statics -> input gate only
     dynamic: ["prcp(mm/day)", "tmax(C)", "tmin(C)", "pet(mm/day)"]
     static:
-      clim: [p_mean, pet_mean, aridity_p_pet, high_prec_freq, high_prec_dur, low_prec_freq, low_prec_dur]
-      topo: [elev_mean, slope_mean, area_km2, relative_travel_time]
-      land: [trees_frac]
+      topo: [area_km2, elev_mean, slope_mean, drainage_density, relative_travel_time]
+      land: [trees_frac, curve_number]
       soil: [soil_awc, sand_frac_top, silt_frac_top, clay_frac_top]
       geol: [geol_permeability]
   concat:                          # LSTM: statics appended to the inputs of every day
     dynamic: ["prcp(mm/day)", "tmax(C)", "tmin(C)", "pet(mm/day)"]
     static:
-      clim: [p_mean, pet_mean, aridity_p_pet, high_prec_freq, high_prec_dur, low_prec_freq, low_prec_dur]
-      topo: [elev_mean, slope_mean, area_km2, relative_travel_time]
-      land: [trees_frac]
+      topo: [area_km2, elev_mean, slope_mean, drainage_density, relative_travel_time]
+      land: [trees_frac, curve_number]
       soil: [soil_awc, sand_frac_top, silt_frac_top, clay_frac_top]
       geol: [geol_permeability]
   none:                            # LSTM: no statics

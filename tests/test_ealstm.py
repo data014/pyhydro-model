@@ -159,7 +159,7 @@ def test_bad_yaml_stops_the_run(tmp_path, change, variant):
 
 
 def test_kratzert_yaml_six_runs():
-    expected = {"ealstm": (EALSTM, 16), "concat": (DiscretizedLSTM, 16), "none": (DiscretizedLSTM, 0)}
+    expected = {"ealstm": (EALSTM, 11), "concat": (DiscretizedLSTM, 11), "none": (DiscretizedLSTM, 0)}
     for runner, approach, unit in ((Lumped, "lumped", "LLSTM"), (Discretized, "discretized", "DLSTM")):
         for variant, (model_type, n_static) in expected.items():
             _, run_cfg = run_config(runner, ["--basin", "4", "--config", str(KRATZERT), "--variant", variant])
@@ -172,7 +172,7 @@ def test_kratzert_yaml_six_runs():
             assert cfg.lr_schedule == {1: 1e-3, 11: 5e-4, 21: 1e-4} and cfg.initial_forget_bias == 5
             assert cfg.output_activation == "linear" and cfg.outlier_action == "none" and run_cfg.init == "kratzert"
             assert run_cfg.seeds == tuple(range(1, 6)) and run_cfg.loss == "nse_star"
-            assert run_cfg.run_dir.name == f"regional_{variant}_{approach}_kratzert"
+            assert run_cfg.run_dir.name == f"regional_{variant}_{approach}_kratzert_noclim"
             assert cfg.model_name == run_cfg.model_label
             assert cfg.model_name == {"ealstm": "EALSTM", "concat": "LSTM-static", "none": "LSTM"}[variant] \
                 + f"-regional-{approach}"

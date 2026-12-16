@@ -80,5 +80,5 @@ def treat_outliers(data, cfg):
     report = OutlierReport(
         upper_threshold=upper_threshold, observed_cms=observed_cms, has_observation=has_observation,
         is_above=is_above, is_treated=is_treated,
-        summary=pd.DataFrame(summary).round(2), flagged=flagged.round(1))
+        summary=pd.DataFrame(summary).round(2), flagged=flagged.round({"observed_cms": 1}))
     return replace(data, raw_observed_cms=new_observed_cms, raw_has_observation=new_has_observation), report

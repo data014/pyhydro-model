@@ -425,16 +425,30 @@ def fit_region_dlstm(model, inputs, target, cfg, epochs, weights, gauge_to_cms, 
         order = torch.randperm(len(pairs)).numpy()
         for first in range(0, len(pairs), cfg.batch_size):
             batch = pairs[order[first:first + cfg.batch_size]]
-            optimizer.zero_grad()
-            batch_loss = 0.0
-            for chunk in plan_chunks(counts[batch[:, 0]], chunk_seqs):
-                g = torch.from_numpy(batch[chunk, 0]).to(device)
-                d = torch.from_numpy(batch[chunk, 1]).to(device)
-                predicted_mm = pair_discharge(model, inputs, g, d) / to_cms[g]
-                loss = region_loss(loss_name, predicted_mm, observed_mm[g, d], to_cms[g], weight[g])
-                loss = loss * (len(chunk) / len(batch))                   # the chunk's share of the batch mean
-                loss.backward()
-                batch_loss += loss.item()
+            while True:                       # out of GPU memory (fragmentation): smaller chunks, same batch again
+                optimizer.zero_grad()
+                batch_loss, out_of_memory = 0.0, False
+                try:
+                    for chunk in plan_chunks(counts[batch[:, 0]], chunk_seqs):
+                        g = torch.from_numpy(batch[chunk, 0]).to(device)
+                        d = torch.from_numpy(batch[chunk, 1]).to(device)
+                        predicted_mm = pair_discharge(model, inputs, g, d) / to_cms[g]
+                        loss = region_loss(loss_name, predicted_mm, observed_mm[g, d], to_cms[g], weight[g])
+                        loss = loss * (len(chunk) / len(batch))           # the chunk's share of the batch mean
+                        loss.backward()
+                        batch_loss += loss.item()
+                except torch.cuda.OutOfMemoryError:
+                    if chunk_seqs <= inputs.max_count:                    # one gauge per chunk already
+                        raise
+                    out_of_memory = True
+                if not out_of_memory:
+                    break
+                predicted_mm = loss = None                                # drop the failed graph, then the cache
+                optimizer.zero_grad(set_to_none=True)
+                if DEVICE.type == "cuda":
+                    torch.cuda.empty_cache()
+                chunk_seqs = max(inputs.max_count, chunk_seqs * 3 // 4)
+                print(f"  out of GPU memory: this batch again, in chunks of <= {chunk_seqs} sequences")
             nn.utils.clip_grad_norm_(model.parameters(), cfg.gradient_clip_norm)
             optimizer.step()
             losses.append(batch_loss)

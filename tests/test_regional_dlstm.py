@@ -196,3 +196,36 @@ def test_gpu_use_text_shows_this_run_and_the_card(monkeypatch):
     monkeypatch.setattr(rd.torch.cuda, "get_per_process_memory_fraction", lambda device=None: 15 / 32)
     monkeypatch.setattr(rd.torch.cuda, "max_memory_reserved", lambda device=None: 14.5 * rd.GB)
     assert rd.gpu_use_text() == " | GPU: this run 14.5 GB (cap 15.0), card 30.0 of 32.0 GB"
+
+
+def test_fit_retries_a_batch_in_smaller_chunks_when_out_of_gpu_memory(monkeypatch, capsys):
+    """A chunk over 4 sequences "runs out of GPU memory": the batch is redone in smaller chunks and training goes on;
+    at one gauge per chunk the error is raised."""
+    import model.regional_dlstm as rd
+
+    torch.manual_seed(3)
+    _, inputs, observed, row_area = _region()
+    after_warmup = np.arange(observed.shape[1]) >= inputs.seq_length - 1
+    target = RegionTarget(observed_cms=observed, has_observation=np.ones_like(observed, bool),
+                          split_masks={"train": np.tile(after_warmup, (3, 1))})
+    gauge_areas = np.array([175.0, 400.0, 100.0])
+    from dataclasses import replace
+    cfg = replace(RegionDLSTMRunConfig(basin="4").gauge_config("DLSTM", "x", 1), hidden_size=8, batch_size=8,
+                  seq_length=inputs.seq_length, train_eval_every=0)
+    model = build_region_dlstm(inputs, SimpleNamespace(row_area_km2=row_area),
+                               SimpleNamespace(unit_area_km2=gauge_areas), target, cfg)
+    weights = nse_star_weights(target, gauge_areas / 86.4)
+    real = rd.pair_discharge
+
+    def tight_memory(model, inputs, g, d):
+        if int(inputs.counts[g].sum()) > 4:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory (test)")
+        return real(model, inputs, g, d)
+
+    monkeypatch.setattr(rd, "pair_discharge", tight_memory)
+    _, history = fit_region_dlstm(model, inputs, target, cfg, 1, weights, gauge_areas / 86.4, "nse_star", 12)
+    assert len(history) == 1 and np.isfinite(history["loss"]).all()
+    assert "out of GPU memory: this batch again, in chunks of <= 9 sequences" in capsys.readouterr().out
+    monkeypatch.setattr(rd, "pair_discharge", lambda *a: (_ for _ in ()).throw(torch.cuda.OutOfMemoryError("x")))
+    with pytest.raises(torch.cuda.OutOfMemoryError):                        # nothing smaller to try
+        fit_region_dlstm(model, inputs, target, cfg, 1, weights, gauge_areas / 86.4, "nse_star", 3)

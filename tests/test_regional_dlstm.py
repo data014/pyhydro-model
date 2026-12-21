@@ -226,6 +226,31 @@ def test_fit_retries_a_batch_in_smaller_chunks_when_out_of_gpu_memory(monkeypatc
     _, history = fit_region_dlstm(model, inputs, target, cfg, 1, weights, gauge_areas / 86.4, "nse_star", 12)
     assert len(history) == 1 and np.isfinite(history["loss"]).all()
     assert "out of GPU memory: this batch again, in chunks of <= 9 sequences" in capsys.readouterr().out
+    assert history["chunk_seqs"].iloc[-1] <= 4                              # the smaller size is kept
     monkeypatch.setattr(rd, "pair_discharge", lambda *a: (_ for _ in ()).throw(torch.cuda.OutOfMemoryError("x")))
     with pytest.raises(torch.cuda.OutOfMemoryError):                        # nothing smaller to try
         fit_region_dlstm(model, inputs, target, cfg, 1, weights, gauge_areas / 86.4, "nse_star", 3)
+
+
+def test_confirm_chunk_shrinks_until_one_real_pass_fits(monkeypatch, capsys):
+    """The linear estimate (12) is too big: a real pass over 8 sequences "runs out of GPU memory"; 12 -> 9 -> 6 fits.
+    When even one gauge's minis do not fit, the run stops with a message."""
+    import model.regional_dlstm as rd
+
+    _, inputs, _, _ = _region()
+    tried = []
+
+    def fake_pass(model, inputs, cfg, n):
+        tried.append(n)
+        if n > 8:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory (test)")
+        return n * rd.GB // 4
+
+    monkeypatch.setattr(rd, "probe_pass", fake_pass)
+    monkeypatch.setattr(rd.torch.cuda, "empty_cache", lambda: None)
+    assert rd.confirm_chunk(None, inputs, None, 12) == 6 and tried == [12, 9, 6]
+    out = capsys.readouterr().out
+    assert "a chunk of 12 sequences runs out of GPU memory: trying 9" in out and "peaks at 1.5 GB" in out
+    monkeypatch.setattr(rd, "probe_pass", lambda *a: (_ for _ in ()).throw(torch.cuda.OutOfMemoryError("x")))
+    with pytest.raises(SystemExit, match="one gauge's 3 minis do not fit"):
+        rd.confirm_chunk(None, inputs, None, 5)

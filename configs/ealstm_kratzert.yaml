@@ -25,7 +25,7 @@ run:
   availability_threshold: 0.8
   epochs: 30
   batch_size: 256                  # (gauge, day) pairs per step
-  seq_length: 270
+  seq_length: 365
   hidden_size: 256
   num_layers: 1
   dropout: 0.4

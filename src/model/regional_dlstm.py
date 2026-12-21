@@ -336,27 +336,57 @@ def memory_budget(run_cfg) -> dict:
             "gpu_max_gb": run_cfg.gpu_max_gb, "ram_reserve_gb": run_cfg.ram_reserve_gb}
 
 
+def probe_pass(model, inputs, cfg, n) -> int:
+    """GPU memory (bytes) of one training forward + backward of n random (row, day) sequences, above what was
+    allocated before. Raises torch.cuda.OutOfMemoryError when n does not fit under the cap."""
+    model.train()
+    torch.cuda.synchronize(DEVICE)
+    torch.cuda.reset_peak_memory_stats(DEVICE)
+    before = torch.cuda.memory_allocated(DEVICE)
+    try:
+        rows = torch.randint(inputs.dynamic_tensor.shape[0], (n,), device=DEVICE)
+        days = torch.randint(cfg.seq_length - 1, inputs.dynamic_tensor.shape[1], (n,), device=DEVICE)
+        windows = pair_windows(inputs.dynamic_tensor, inputs.static_tensor, rows, days, cfg.seq_length)
+        model.unit_yield(windows).sum().backward()
+        torch.cuda.synchronize(DEVICE)
+        return torch.cuda.max_memory_allocated(DEVICE) - before
+    finally:
+        model.zero_grad(set_to_none=True)
+
+
 def bytes_per_sequence(model, inputs, cfg) -> float:
     """Training memory of one (row, day) sequence: measured on the GPU (forward + backward of PROBE_SEQUENCES),
     estimated on the CPU (input window + ~12 H floats per step and layer kept for the backward pass)."""
     width = inputs.dynamic_tensor.shape[-1] + inputs.static_tensor.shape[-1]
     if DEVICE.type != "cuda":
         return 4.0 * cfg.seq_length * (2 * width + 12 * cfg.hidden_size * cfg.num_layers)
-    model.train()
-    torch.cuda.synchronize(DEVICE)
-    torch.cuda.reset_peak_memory_stats(DEVICE)
-    before = torch.cuda.memory_allocated(DEVICE)
-    rows = torch.randint(inputs.dynamic_tensor.shape[0], (PROBE_SEQUENCES,), device=DEVICE)
-    days = torch.randint(cfg.seq_length - 1, inputs.dynamic_tensor.shape[1], (PROBE_SEQUENCES,), device=DEVICE)
-    model.unit_yield(pair_windows(inputs.dynamic_tensor, inputs.static_tensor, rows, days, cfg.seq_length)).sum().backward()
-    torch.cuda.synchronize(DEVICE)
-    used = torch.cuda.max_memory_allocated(DEVICE) - before
-    model.zero_grad(set_to_none=True)
-    return used / PROBE_SEQUENCES
+    return probe_pass(model, inputs, cfg, PROBE_SEQUENCES) / PROBE_SEQUENCES
+
+
+def confirm_chunk(model, inputs, cfg, chunk) -> int:
+    """The estimate scales the PROBE_SEQUENCES probe linearly, but cuDNN's memory for a large batch can be more
+    than that (and needs large contiguous blocks). Run one real forward + backward of `chunk` sequences under the
+    cap; on out of memory try 3/4 of it, down to one gauge's minis. -> the largest size tried that fit."""
+    while True:
+        try:
+            peak = probe_pass(model, inputs, cfg, chunk)
+            break
+        except torch.cuda.OutOfMemoryError:
+            if chunk <= inputs.max_count:
+                raise SystemExit(f"one gauge's {inputs.max_count} minis do not fit in the GPU budget: "
+                                 f"free memory, raise --gpu-max-gb or lower --hidden-size") from None
+        torch.cuda.empty_cache()                                 # after the except: the failed graph is gone
+        smaller = max(inputs.max_count, chunk * 3 // 4)
+        print(f"  a chunk of {chunk} sequences runs out of GPU memory: trying {smaller}")
+        chunk = smaller
+    torch.cuda.empty_cache()
+    print(f"checked on the GPU: a chunk of {chunk} sequences peaks at {peak / GB:.1f} GB")
+    return chunk
 
 
 def chunk_size(run_cfg, model, inputs, cfg, budget) -> int:
-    """Sequences per chunk: CHUNK_SAFETY x the free budget / bytes per sequence, at least one gauge's minis."""
+    """Sequences per chunk: CHUNK_SAFETY x the free budget / bytes per sequence, at least one gauge's minis; on the
+    GPU then confirmed by one real pass of that size (confirm_chunk)."""
     per_sequence = bytes_per_sequence(model, inputs, cfg)
     if DEVICE.type == "cuda":
         params = sum(p.numel() * p.element_size() for p in model.parameters())
@@ -370,7 +400,7 @@ def chunk_size(run_cfg, model, inputs, cfg, budget) -> int:
                          f"free memory or lower --hidden-size")
     print(f"memory: {per_sequence / 2 ** 20:.1f} MB per sequence, {headroom / GB:.1f} GB headroom -> "
           f"{chunk} sequences per chunk")
-    return chunk
+    return confirm_chunk(model, inputs, cfg, chunk) if DEVICE.type == "cuda" else chunk
 
 
 # ----------------------------------------------------------------------------------------------------------
@@ -398,8 +428,10 @@ def predict_region_dlstm(model, inputs, days, chunk_seqs):
 
 def fit_region_dlstm(model, inputs, target, cfg, epochs, weights, gauge_to_cms, loss_name, chunk_seqs):
     """Train for exactly `epochs` epochs on every observed training (gauge, day) pair; keep the final epoch.
-    Each batch of `cfg.batch_size` pairs runs in chunks of at most `chunk_seqs` sequences, gradients accumulated.
-    Every `cfg.train_eval_every` epochs and after the last, logs the training NSE over gauges. -> (model, history)."""
+    Each batch of `cfg.batch_size` pairs runs in chunks of at most `chunk_seqs` sequences, gradients accumulated;
+    out of GPU memory, the batch is redone in smaller chunks and the smaller size is kept from then on (history
+    column chunk_seqs, so the caller can keep it too). Every `cfg.train_eval_every` epochs and after the last, logs
+    the training NSE over gauges. -> (model, history)."""
     train_mask = target.split_masks["train"]
     test_mask = target.split_masks.get("test")
     assert test_mask is None or not (train_mask & test_mask).any(), "training days overlap the test split"
@@ -448,7 +480,7 @@ def fit_region_dlstm(model, inputs, target, cfg, epochs, weights, gauge_to_cms, 
                 if DEVICE.type == "cuda":
                     torch.cuda.empty_cache()
                 chunk_seqs = max(inputs.max_count, chunk_seqs * 3 // 4)
-                print(f"  out of GPU memory: this batch again, in chunks of <= {chunk_seqs} sequences")
+                print(f"  out of GPU memory: this batch again, in chunks of <= {chunk_seqs} sequences from now on")
             nn.utils.clip_grad_norm_(model.parameters(), cfg.gradient_clip_norm)
             optimizer.step()
             losses.append(batch_loss)
@@ -461,7 +493,8 @@ def fit_region_dlstm(model, inputs, target, cfg, epochs, weights, gauge_to_cms, 
                       "mean_train_nse": float(np.nanmean(gauge_nse)),
                       "median_train_mae": float(np.nanmedian(gauge_mae))}
         history.append({"epoch": epoch, "loss": float(np.mean(losses)), **scored,
-                        "lr": optimizer.param_groups[0]["lr"], "seconds": round(time.time() - start_time, 1)})
+                        "lr": optimizer.param_groups[0]["lr"], "chunk_seqs": chunk_seqs,
+                        "seconds": round(time.time() - start_time, 1)})
         nse_text = ("(not scored)" if np.isnan(scored["median_train_nse"]) else
                     f"train NSE median {scored['median_train_nse']:6.3f}, mean {scored['mean_train_nse']:6.3f}")
         print(f"  epoch {epoch:3d} | loss {history[-1]['loss']:8.4f} | {nse_text} | {time.time() - start_time:5.0f}s"
@@ -566,6 +599,7 @@ def train_region_dlstm(run_cfg: RegionDLSTMRunConfig) -> pd.DataFrame:
                                        run_cfg.model_class)
             model, history = fit_region_dlstm(model, inputs, target, cfg, run_cfg.epochs, weights, gauge_to_cms,
                                               run_cfg.loss, chunk_seqs)
+            chunk_seqs = int(history["chunk_seqs"].iloc[-1])       # smaller after an out of memory: keep it
         except Exception as error:
             print(f"FAILED seed {seed}: {error!r}")
             errors.append({"Gauge_ID": None, "seed": seed, "error": repr(error)})

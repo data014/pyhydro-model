@@ -188,8 +188,9 @@ There is no explicit routing. Travel between minis is under about a day, so the 
   - `sqrt_mse`, the MSE on $\sqrt{Q+1}$, so one flood cannot dominate a minibatch.
 - **Optimiser** (Kratzert et al. 2019, ealstm code).
   - Adam (`AdamW` with `weight_decay` 0), gradient-norm clip 1.0.
-  - Learning rate `lr_schedule`: 1e-3 for epochs 1–10, 5e-4 for 11–25, 1e-4 from 26 on.
-  - `fit` stops early after `early_stop_patience` (30) epochs without improvement, or at `max_epochs` (100).
+  - Learning rate `lr_schedule`: 1e-3 for epochs 1–15, 5e-4 for 16–30, 1e-4 from 31 on (`lr_strategy` `fixed`), or
+    the same rates when the validation score stops improving (`plateau`).
+  - `fit` stops early after `early_stop_patience` (30) epochs without improvement, or at `max_epochs` (45).
 - **Checkpoint** (`fit`, notebooks). After every epoch, the model predicts the train + val days and computes
   `checkpoint_metric` on the validation days; the epoch with the highest score is kept. The same score drives early
   stopping, while `loss_function` still trains the weights. Test is never run during training.
@@ -256,29 +257,28 @@ venv_pyhydro\Scripts\python -m model.local --basin 04 --phase train --models DLS
 | phase | what it does | writes |
 |---|---|---|
 | `select` | keeps gauges with status `ok` and observed discharge on **more than** `--threshold` (0.8) of the days from `--start-date` (default: the earlier period start) to the later of `--train-end` / `--test-end` | `selected_gauges.csv`, `selection_config.json` |
-| `train` | trains each model (`--models`, default LLSTM and DLSTM), selected gauge and seed (`--seeds`, default 1–5) for exactly `--epochs` epochs, then predicts the train and test days once with the final weights | `<MODEL>_metrics_seeds.xlsx`, `<MODEL>_metrics_ens.xlsx`, `plots/`, `training_config.json`; per run `models/<code>/<MODEL>_<code>_S<seed>_config.json` (no weights, no history) |
+| `train` | trains each model (`--models`, default LLSTM and DLSTM), selected gauge and seed (`--seeds`, default 1–5) for exactly `--epochs` epochs, then predicts the train and test days once with the weights of the best training epoch | `<MODEL>_metrics_seeds.xlsx`, `<MODEL>_metrics_ens.xlsx`, `plots/`, `training_config.json`, `experiments.yaml`; per run `gauges/<code>/<MODEL>_<code>_S<seed>_…`: `best.pt`, `final.pt`, `history.csv`, `summary.json`, `config.json` |
 
-- **Model and training (Kratzert et al. 2019).** One LSTM layer of 256 cells over 365-day windows of prcp, tmax and
-  tmin (no lags), dropout, one Linear head; batch 256; forget-gate bias 5; gradient clip 1; Adam with no weight decay;
-  learning rate 1e-3 → 5e-4 (epoch 11) → 1e-4 (epoch 26); NSE loss. LLSTM has no statics (one node).
+- **Model and training.** Every setting, period and feature comes from `configs/experiments.yaml`; the values are
+  listed in [docs/LSTM_Setup.md](../docs/LSTM_Setup.md). LLSTM has no statics (one node).
 - **Options and defaults.** Every model / training option defaults to `settings.Config`, so changing a value there
   changes the runner: `--epochs` (`max_epochs`), `--batch-size`, `--seq-length`, `--hidden-size`, `--num-layers`,
   `--dropout`, `--loss nse|mse|mae` (`loss_function`), `--weight-decay`. The values are printed before training and
   saved in `training_config.json`.
-- **Splits.** The default splits are train 1985-06-01 – 1996-05-31 and test 1996-06-01 – 2006-05-31. There is **no
+- **Splits.** The default splits are train 1985-06-01 – 2000-05-31 and test 2000-06-01 – 2010-05-31. There is **no
   validation split**. The first training year only feeds the 365-day input windows, so the scored training days are
-  1986-05-31 – 1996-05-31. The outlier threshold comes from the training days only, and the test record is not
+  1986-05-31 – 2000-05-31. The outlier threshold comes from the training days only, and the test record is not
   outlier-treated. The minimum record (`min_obs_per_split`) is checked on train only.
 - **Custom periods.** `--train-start/--train-end/--test-start/--test-end` take any dates, in any order (test before
   train too) and of any length. The record is loaded from `--start-date` (default: the earlier period start) to the
   later period end, and the same window sets the availability check. Its first 364 days only feed the inputs, so set
-  `--start-date` one year earlier to score that year too. `--run-tag <tag>` writes to `local_<tag>/` or
-  `regional_seq_<tag>/` instead of overwriting the default folder. Example (swapped periods):
+  `--start-date` one year earlier to score that year too. `--run-tag <tag>` appends the tag to
+  the run's folder name instead of overwriting the default folder. Example (swapped periods):
   `--start-date 1985-06-01 --train-start 1996-06-01 --train-end 2006-05-31 --test-start 1986-06-01 --test-end 1996-05-31 --run-tag swap`.
-- **Training** (`training.fit_fixed_epochs`). The runner uses the same minibatch loop and learning-rate schedule as
-  `fit`, with no early stop and no checkpoint selection. It keeps the **final epoch**. Every `--eval-every` epochs
-  and after the last, the model predicts the training days only (monitoring).
-- **Evaluation.** After training, each seed's final model predicts the train and test days **once**, for metrics
+- **Training** (`training.fit_fixed_epochs`). The runner uses the same minibatch loop and learning-rate strategies as
+  `fit`, with no early stop. After every epoch the model predicts the training days only; the epoch with the best
+  training score is kept, and the `plateau` strategy watches the same score.
+- **Evaluation.** After training, each seed's kept model predicts the train and test days **once**, for metrics
   only. The test never drives any choice. The seed ensemble is the mean of the seeds' predictions.
 - **Metrics files**, one row per gauge, rewritten after every gauge. `s1..s5` follow the order of `--seeds`. How to
   read every column: [docs/metrics_interpretation.md](../docs/metrics_interpretation.md).
@@ -296,7 +296,6 @@ venv_pyhydro\Scripts\python -m model.local --basin 04 --phase train --models DLS
   - `test_nse_cdf.png`: CDF of ensemble test NSE for every model with an ensemble file in the folder.
 - **Reproducibility.** Each seed seeds Python, numpy and torch, and turns on deterministic torch kernels. Two runs
   with the same arguments give identical results.
-- Weights and per-epoch histories are not saved.
 
 ### Regional pretraining (`regional`): stage 1 of the regional LSTM
 
@@ -309,24 +308,23 @@ venv_pyhydro\Scripts\python -m model.regional --basin 06 --phase all --inputs se
 This runner trains **one LLSTM shared by every selected gauge of the basin**, which is the pretrained model that
 stage 2 fine-tunes per gauge. It takes every option of `model.local` (its `--loss` is replaced by the regional
 one), including `--phase select|train|all`, plus `--loss nse_star|mae`, `--inputs seq|api` and `--statics`. Its
-`--epochs` default is 30; every other model / training default comes from `settings.Config` as in the local runner
-(one 256-cell layer, forget bias 5, Adam, lr 1e-3 → 5e-4 → 1e-4).
+defaults come from `configs/experiments.yaml` (model `Regional-LLSTM`), the same as for the other models.
 
 `--inputs` chooses the input logic, and each choice writes to its own folder. Every regional variant reads rain,
-tmax, tmin and PET:
+tmin, tmax and PET:
 
 | `--inputs` | inputs per target day *d* (all include day *d*'s forcing) | folder, file prefix |
 |---|---|---|
-| `seq` (default) | a 365-day sequence of rain, tmax, tmin and PET for days *d*−364 … *d*; 4 per step | `models/regional_seq/`, `LLSTM-regional-seq_*` |
-| `api` | `seq` plus 4 antecedent precipitation indices per step; 8 per step | `models/regional_api/`, `LLSTM-regional-api_*` |
+| `seq` (default) | a 365-day sequence of rain, tmin, tmax and PET for days *d*−364 … *d*; 4 per step | `models/Regional-LLSTM_<strategy>/`, `LLSTM-regional-seq_*` |
+| `api` | `seq` plus 4 antecedent precipitation indices per step; 8 per step | `models/Regional-LLSTM_<strategy>_api/`, `LLSTM-regional-api_*` |
 
 - **API features.** $\mathrm{API}_k(d)=P(d)+k\,\mathrm{API}_k(d-1)$ with $k$ = 0.85, 0.95, 0.98 and 0.995. Their
   half-lives are about 4 days, 2 weeks, 1 month and 4.5 months, so they summarise storm, soil-moisture, seasonal and
   baseflow memory (Kohler & Linsley, 1951). The slowest index reaches beyond the 365-day window. Each index starts
   at the steady state of the first year's mean rain.
-- **`--statics`** adds 9 attributes per gauge from `gauges/attributes/`. They are standardised across the gauges and
+- **`--statics`** takes 9 attributes per gauge from `gauges/attributes/` instead of the configured statics. They are standardised across the gauges and
   appended to every input step, as in Kratzert et al. (2019). The run writes to a folder with `_static` appended
-  (e.g. `regional_api_static/`) and its file prefix gets `-static`. Statics work with any `--inputs`.
+  (e.g. `Regional-LLSTM_fixed_api_static/`) and its file prefix gets `-static`. Statics work with any `--inputs`.
 
   | attribute | file | role |
   |---|---|---|
@@ -344,14 +342,13 @@ tmax, tmin and PET:
 Everything else is the same as the local runner:
 - the gauge selection;
 - the train and test splits, with no validation set;
-- the learning-rate schedule, keeping the final epoch;
-- a batch of 256;
-- no statics unless `--statics` is given.
+- the learning-rate strategy, keeping the epoch with the best training score (median NSE over gauges by default);
+- a batch of 256.
 
 Four things differ from the local runners:
 
-- **Scoring.** After training, each seed's final weights predict the train and test days once. Nothing is chosen
-  from the test years (1996-06-01 – 2006-05-31): there is no checkpoint and no early stop. The metrics files have the
+- **Scoring.** After training, each seed's kept weights predict the train and test days once. Nothing is chosen
+  from the test years (2000-06-01 – 2010-05-31). The metrics files have the
   same columns as the local runner's. `train_hnse` is the epoch with the best **median** training NSE over gauges,
   so it is the same for every gauge of a seed. The test record is not outlier-treated.
 
@@ -368,16 +365,18 @@ Four things differ from the local runners:
   (Kratzert et al. 2019, HESS) and the default in NeuralHydrology (Kratzert et al. 2022, JOSS). `--loss mae` uses MAE
   in m³/s instead, where the large gauges dominate.
 
-The output bias starts at the mean specific yield over the gauges. Outputs go to `models/regional_seq/` for `seq`
-and `models/regional_api/` for `api`, where every `LLSTM-regional` prefix below becomes `LLSTM-regional-seq` or
+The output bias starts at the mean specific yield over the gauges. Outputs go to the folders above,
+where every `LLSTM-regional` prefix below becomes `LLSTM-regional-seq` or
 `LLSTM-regional-api`. Each run overwrites only its own folder:
 
 | file | content |
 |---|---|
 | `selected_gauges.csv`, `training_config.json` | the gauge list and the run settings |
 | `LLSTM-regional_metrics_seeds.xlsx`, `LLSTM-regional_metrics_ens.xlsx` | one row per gauge, the same columns as the local runner's metrics files (see [docs/metrics_interpretation.md](../docs/metrics_interpretation.md)); sheet `errors` in the seeds file if a seed failed |
-| `LLSTM-regional_S<seed>_final.pt` | final-epoch weights: the stage-2 starting point |
-| `LLSTM-regional_S<seed>_history.csv` | per epoch: loss, and median and mean training NSE over the gauges |
+| `LLSTM-regional_S<seed>_best.pt` | weights of the best training epoch: scored, and the stage-2 starting point |
+| `LLSTM-regional_S<seed>_final.pt` | weights of the last epoch |
+| `LLSTM-regional_S<seed>_history.csv` | per epoch: learning rate, loss and the training scores over the gauges |
+| `LLSTM-regional_S<seed>_summary.json` | best epoch, learning-rate changes, features |
 | `LLSTM-regional_config.json` | the gauges and their areas, the NSE\* weights, the dynamic scaler (`mean`, `scale`), the input names (4 for `seq`, 8 for `api`), `seq_length` and the `Config` |
 | `LLSTM-regional_predictions.parquet` | the test days: date, gauge, `scored`, observed, predicted per seed and the ensemble |
 | `plots/` | `training_curve` (loss and median training NSE per epoch); test only: `test_metrics_per_gauge` (NSE bars with seed dots, plus PBIAS), `test_cdf` (NSE over gauges), `test_nse_vs_area`, `test_nse_map` (watersheds coloured by test NSE), `test_hydrographs_overview` (the first test year of every gauge), `hydrographs/<code>_test.png` |

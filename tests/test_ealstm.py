@@ -11,7 +11,7 @@ import yaml
 
 torch = pytest.importorskip("torch")
 
-from model.ealstm import CONFIG_FILE, EALSTM, kratzert_init, read_config, run_config  # noqa: E402
+from model.ealstm import CONFIG_FILE, EALSTM, EXPERIMENTS, kratzert_init, run_config  # noqa: E402
 from model.features import make_tensors  # noqa: E402
 from model.model import DiscretizedLSTM  # noqa: E402
 from model.regional import (  # noqa: E402
@@ -36,9 +36,7 @@ from model.training import predict  # noqa: E402
 
 Lumped = import_module("model.ea-lstm-lumped").EALSTMLumpedRunConfig              # hyphens: no import statement
 Discretized = import_module("model.ea-lstm-discretized").EALSTMDiscretizedRunConfig
-STATICS = ["area_km2", "elev_mean", "slope_mean", "longest_flowpath_km", "drainage_density"]
-KRATZERT = CONFIG_FILE.parent / "ealstm_kratzert.yaml"           # the default
-IMD = ["prcp(mm/day)", "tmax(C)", "tmin(C)", "pet(mm/day)"]
+IMD = ["prcp(mm/day)", "tmin(C)", "tmax(C)", "pet(mm/day)"]
 
 D, S, H, L = 3, 2, 8, 12
 
@@ -105,16 +103,16 @@ def test_checkpoint_loads_into_the_plain_model_and_bad_settings_raise():
 
 
 def _plain_yaml(tmp_path):
-    """The Kratzert YAML without its `model` block: PyTorch's initialisation and the exp output."""
-    content = yaml.safe_load(KRATZERT.read_text(encoding="utf-8"))
-    del content["model"]
+    """The central file with PyTorch's initialisation and the exp output for the EA-LSTMs."""
+    content = yaml.safe_load(CONFIG_FILE.read_text(encoding="utf-8"))
+    for name in EXPERIMENTS.values():
+        content["models"][name].update(output="exp", init="pytorch")
     path = tmp_path / "plain.yaml"
     path.write_text(yaml.safe_dump(content), encoding="utf-8")
     return path
 
 
-def test_kratzert_yaml_is_the_default_and_the_model_block_is_optional(tmp_path):
-    assert CONFIG_FILE == KRATZERT
+def test_head_and_init_come_from_the_central_file(tmp_path):
     phase, lumped = run_config(Lumped, ["--basin", "4"])
     assert phase == "all" and lumped.variant == "ealstm" and lumped.init == "kratzert"
     assert lumped.config_overrides["output_activation"] == "linear"
@@ -123,57 +121,32 @@ def test_kratzert_yaml_is_the_default_and_the_model_block_is_optional(tmp_path):
     assert plain.gauge_config("LLSTM", "001-X", 1).output_activation == "exp"
 
 
-def test_flags_override_the_yaml_and_name_the_outputs():
+def test_flags_override_the_file_and_name_the_outputs():
     args = ["--basin", "4", "--phase", "train", "--epochs", "2", "--seeds", "7", "--run-tag", "t", "--loss", "mae"]
     phase, lumped = run_config(Lumped, args)
     assert phase == "train" and (lumped.epochs, lumped.seeds, lumped.loss) == (2, (7,), "mae")
     assert lumped.config_overrides["outlier_action"] == "none" and lumped.hidden_size == 256
-    assert lumped.run_dir.name == "regional_ealstm_lumped_t"
+    assert lumped.run_dir.name == "Regional-EA-LSTM-Lumped_fixed_t"
     assert lumped.metrics_path("LLSTM", "ens").name == "EALSTM-regional-lumped_metrics_ens.xlsx"
-    _, mini = run_config(Discretized, [*args, "--gpu-max-gb", "8"])
+    _, mini = run_config(Discretized, [*args, "--gpu-max-gb", "8", "--lr-strategy", "plateau"])
     assert mini.gpu_max_gb == 8 and mini.gpu_reserve_gb == 1 and mini.epochs == 2
-    assert mini.run_dir.name == "regional_ealstm_discretized_t"
+    assert mini.run_dir.name == "Regional-EA-LSTM-Discretized_plateau_t"
     assert mini.metrics_path("DLSTM", "seeds").name == "EALSTM-regional-discretized_metrics_seeds.xlsx"
     assert RegionRunConfig.model_class is RegionDLSTMRunConfig.model_class is DiscretizedLSTM
 
 
-DYN = {"dynamic": ["prcp(mm/day)"]}
-
-
-@pytest.mark.parametrize("change, variant", [
-    ({"extra": {}}, "ealstm"), ({"run": {"epoch": 3}}, "ealstm"), ({"config": {"hidden_size": 64}}, "ealstm"),
-    ({"config": {"output_activation": "exp"}}, "ealstm"), ({"config": {"typo": 1}}, "ealstm"),
-    ({"model": {"init": "xavier"}}, "ealstm"),
-    ({"lumped": {"ealstm": {**DYN, "static": {"hydro": ["q_mean"]}}}}, "ealstm"),
-    ({"lumped": {"ealstm": {**DYN, "static": {}}}}, "ealstm"),
-    ({"lumped": {"ealstm": {"static": {"topo": ["x"]}}}}, "ealstm"),
-    ({"lumped": {"none": {**DYN, "static": {"topo": ["elev_mean"]}}}}, "none"),
-    ({"lumped": {"memory": {"gpu_max_gb": 4}, "ealstm": {**DYN, "static": {"topo": ["x"]}}}}, "ealstm"),
-    ({"lumped": {"ealstm": {**DYN, "static": {"topo": ["elev_mean"]}}}}, "concat")])     # no lumped.concat block
-def test_bad_yaml_stops_the_run(tmp_path, change, variant):
-    content = {**yaml.safe_load(CONFIG_FILE.read_text(encoding="utf-8")), **change}
-    path = tmp_path / "bad.yaml"
-    path.write_text(yaml.safe_dump(content), encoding="utf-8")
-    with pytest.raises(SystemExit):
-        read_config(path, "lumped", variant)
-
-
-def test_kratzert_yaml_six_runs():
-    expected = {"ealstm": (EALSTM, 11), "concat": (DiscretizedLSTM, 11), "none": (DiscretizedLSTM, 0)}
+def test_the_variants_change_only_the_model():
+    expected = {"ealstm": (EALSTM, 6), "concat": (DiscretizedLSTM, 6), "none": (DiscretizedLSTM, 0)}
     for runner, approach, unit in ((Lumped, "lumped", "LLSTM"), (Discretized, "discretized", "DLSTM")):
         for variant, (model_type, n_static) in expected.items():
-            _, run_cfg = run_config(runner, ["--basin", "4", "--config", str(KRATZERT), "--variant", variant])
+            _, run_cfg = run_config(runner, ["--basin", "4", "--variant", variant])
             cfg = run_cfg.gauge_config(unit, "001-X", 1)
             n_static += approach == "discretized" and variant != "none"                  # + relative_travel_time
             assert sum(len(c) for c in cfg.static_features.values()) == n_static
             assert cfg.use_static_features == (variant != "none") and cfg.dynamic_feature_names == IMD
-            assert (cfg.seq_length, cfg.dropout, cfg.hidden_size, cfg.batch_size, cfg.max_epochs) == \
-                (270, .4, 256, 256, 30)
-            assert cfg.lr_schedule == {1: 1e-3, 11: 5e-4, 21: 1e-4} and cfg.initial_forget_bias == 5
-            assert cfg.output_activation == "linear" and cfg.outlier_action == "none" and run_cfg.init == "kratzert"
-            assert run_cfg.seeds == tuple(range(1, 6)) and run_cfg.loss == "nse_star"
-            assert run_cfg.run_dir.name == f"regional_{variant}_{approach}_kratzert_noclim"
-            assert cfg.model_name == run_cfg.model_label
+            assert cfg.output_activation == "linear" and run_cfg.init == "kratzert" and run_cfg.loss == "nse_star"
+            suffix = "" if variant == "ealstm" else f"_{variant}"
+            assert run_cfg.run_dir.name == f"{EXPERIMENTS[approach]}_fixed{suffix}"
             assert cfg.model_name == {"ealstm": "EALSTM", "concat": "LSTM-static", "none": "LSTM"}[variant] \
                 + f"-regional-{approach}"
             torch.manual_seed(0)
@@ -238,7 +211,7 @@ def _target(observed, n_train, warmup):
 @pytest.mark.parametrize("plain, variant", [(True, "ealstm"), (False, "ealstm"), (False, "none")])
 def test_lumped_fits_and_predicts(tmp_path, plain, variant):
     rng = np.random.default_rng(0)
-    config = _plain_yaml(tmp_path) if plain else KRATZERT
+    config = _plain_yaml(tmp_path) if plain else CONFIG_FILE
     _, run_cfg = run_config(Lumped, ["--basin", "4", "--config", str(config), "--variant", variant])
     cfg = replace(run_cfg.gauge_config("LLSTM", "x", 1), hidden_size=H, seq_length=5, batch_size=16)
     n_static = 0 if variant == "none" else 6
@@ -264,7 +237,7 @@ def test_lumped_fits_and_predicts(tmp_path, plain, variant):
 @pytest.mark.parametrize("plain, variant", [(True, "ealstm"), (False, "concat")])
 def test_discretized_fits_and_predicts(tmp_path, plain, variant):
     rng = np.random.default_rng(1)
-    config = _plain_yaml(tmp_path) if plain else KRATZERT
+    config = _plain_yaml(tmp_path) if plain else CONFIG_FILE
     _, run_cfg = run_config(Discretized, ["--basin", "4", "--config", str(config), "--variant", variant])
     cfg = replace(run_cfg.gauge_config("DLSTM", "x", 1), hidden_size=H, seq_length=5, batch_size=8)
     row_area, areas = np.array([60.0, 40.0, 900.0]), np.array([100.0, 900.0])           # gauges with 2 and 1 minis

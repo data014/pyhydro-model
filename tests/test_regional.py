@@ -12,7 +12,6 @@ from model.features import antecedent_index, build_dynamic_inputs, make_tensors 
 from model.model import DiscretizedLSTM  # noqa: E402
 from model.regional import (  # noqa: E402
     API_K,
-    FORCING,
     MODEL_NAME,
     RegionRunConfig,
     RegionTarget,
@@ -24,6 +23,8 @@ from model.regional import (  # noqa: E402
     region_statics,
 )
 from model.settings import Config  # noqa: E402
+
+FORCING = ["prcp(mm/day)", "tmin(C)", "tmax(C)", "pet(mm/day)"]      # configs/experiments.yaml
 
 
 def _model(areas, n_dynamic=4, **kw):
@@ -100,15 +101,17 @@ def test_seq_config_matches_local_runner():
     from model.local import LocalRunConfig, parse_args
 
     run_cfg = RegionRunConfig(basin="4")                                                 # seq is the default
-    assert run_cfg.inputs == "seq" and run_cfg.epochs == 30 and run_cfg.loss == "nse_star"
+    assert run_cfg.inputs == "seq" and run_cfg.epochs == 45 and run_cfg.loss == "nse_star"
     cfg = run_cfg.gauge_config("LLSTM", "001-X", seed=1)
     local = LocalRunConfig(basin="4").gauge_config("LLSTM", "001-X", seed=1)
     assert cfg.seq_length == 365 and cfg.warmup_days == 364 and cfg.batch_size == Config().batch_size
     assert cfg.dynamic_feature_names == FORCING and cfg.splits == local.splits and cfg.api_k == []
-    assert local.dynamic_feature_names == ["prcp(mm/day)", "tmax(C)", "tmin(C)"]          # the local runner: no pet
+    assert local.dynamic_feature_names == FORCING                                         # the same for every model
     assert cfg.unit_level == "gauge" and set(cfg.splits) == {"train", "test"} and MODEL_NAME == cfg.model_name
-    assert parse_args(["--basin", "4"], defaults=RegionRunConfig())[1].epochs == 30
-    assert cfg.model_name == "LLSTM-regional-seq" == run_cfg.model_label and not cfg.use_static_features
+    assert parse_args(["--basin", "4"], defaults=RegionRunConfig())[1].epochs == 45
+    assert cfg.model_name == "LLSTM-regional-seq" == run_cfg.model_label
+    assert cfg.use_static_features and "relative_travel_time" not in cfg.static_features["topo"]
+    assert not local.use_static_features                                                  # one node: statics scale to 0
     assert run_cfg.run_dir.name == "regional_seq"
     assert run_cfg.metrics_path("LLSTM", "ens").name == "LLSTM-regional-seq_metrics_ens.xlsx"
     for bad in ({"inputs": "lags"}, {"models": ("DLSTM",)}):

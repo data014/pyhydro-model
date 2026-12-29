@@ -1,0 +1,124 @@
+# The one configuration of the six LSTM experiments. Every runner and settings.Config read their defaults from here
+# (loader and checks: src/model/experiment_config.py). An unknown or misspelt key stops the run.
+#
+#   python -m model.run --basin 04 --model all                              # the six models, one after another
+#   python -m model.run --basin 04 --model Local-LLSTM Local-DLSTM          # some of them
+#   python -m model.run --basin 04 --model all --lr-strategy plateau        # or set learning_rate.strategy below
+#   python -m model.compare_experiments --basin 04                          # the six side by side, and the pairs below
+#   -> outputs/<basin_id>_<name>/models/<Model>_<strategy>[_<run_tag>]/
+
+# ------------------------------------------------------------------------------------------------
+# 1. Data: chronological split, no validation set (dates inclusive)
+# ------------------------------------------------------------------------------------------------
+data:
+  start_date: "1985-06-01"                         # first forcing day; the first seq_length - 1 days only feed windows
+  train_period: ["1985-06-01", "2000-05-31"]       # 15 years: weights, scalers, loss weights, LR and checkpoint choices
+  test_period: ["2000-06-01", "2010-05-31"]        # 10 years: predicted once after training, for metrics only
+  availability_threshold: 0.8                      # keep gauges observed on more than this share of all these days
+
+# ------------------------------------------------------------------------------------------------
+# 2. Training: the same for all six models
+# ------------------------------------------------------------------------------------------------
+training:
+  epochs: 45
+  seq_length: 365
+  batch_size: 256                                  # target days (local) or (gauge, day) pairs (regional) per step
+  hidden_size: 256
+  num_layers: 1
+  dropout: 0.4
+  weight_decay: 0.0                                # 0 = Adam
+  gradient_clip_norm: 1.0
+  initial_forget_bias: 5.0
+  outlier_action: none                             # none | drop | clip (training days only)
+  eval_every: 1                                    # score the training days every N epochs; plateau needs 1
+  seeds: [1, 2, 3, 4, 5]
+
+learning_rate:
+  strategy: fixed                                  # fixed (strategy 1) | plateau (strategy 2, adaptive)
+  stages: [1.0e-3, 5.0e-4, 1.0e-4]                 # both strategies step through exactly these rates
+  fixed:
+    start_epochs: [1, 16, 31]                      # first epoch of each stage: 1-15, 16-30, 31-45
+  plateau:
+    patience: 10                                   # next stage after this many epochs in a row without improvement
+    delta: 0.001                                   # an improvement is a gain of more than this (absolute)
+
+# training score that drives the plateau strategy and picks the best checkpoint (never the test years)
+monitor: median_nse                                # median over gauges of the training NSE (one gauge: its NSE)
+# monitor: nse_star                                # 1 - NSE* loss over all training days; poor gauges weigh more
+
+checkpoint: best_train                             # weights scored on test: best_train | final (last epoch); both saved
+
+# memory only: these limits do not change the settings above. Batches over them run in chunks, gradients accumulated
+memory:
+  gpu_max_gb: 14.0                                 # regional discretized: use at most this (the server caps at 16)
+  gpu_reserve_gb: 2.0                              # ... and leave this much free
+  ram_reserve_gb: 2.0
+  local_max_sequences: 1536                        # Local-DLSTM: (mini, day) sequences per pass; null = whole batch
+
+# ------------------------------------------------------------------------------------------------
+# 3. Features: shared by the six models
+# ------------------------------------------------------------------------------------------------
+features:
+  # columns of forcings/<id>.csv
+  dynamic_features: [
+    "prcp(mm/day)", 
+    "tmin(C)", 
+    "tmax(C)", 
+    "pet(mm/day)"]   
+  
+  # category -> columns, or "all" (every numeric column without gaps). Categories: topo, clim, land, soil, geol, anth
+  static_features:
+    topo: [area_km2, elev_mean, slope_mean, longest_flowpath_km, drainage_density, relative_travel_time]
+    # clim: [aridity_p_pet, p_max]                 # 1967-2025 averages: they would carry the test years into training
+    land: [curve_number]
+    # soil: [soil_awc]
+    # geol: [geol_permeability]
+    # anth: [...]
+
+# ------------------------------------------------------------------------------------------------
+# 4. The six models: what differs from the shared blocks above
+#    loss, output (exp | linear), init (pytorch | kratzert)
+#    optional: dynamic_features / static_features (replace the shared ones), exclude_static (drop some columns),
+#              training (replace some keys of section 2)
+# ------------------------------------------------------------------------------------------------
+models:
+  Local-LLSTM:                                     # Baseline 1
+    loss: nse
+    output: exp
+    init: pytorch
+    static_features: {}                            # one node per model: every scaled static would be 0
+
+  Local-DLSTM:                                     # discretized approach
+    loss: nse
+    output: exp
+    init: pytorch
+
+  Regional-LLSTM:                                  # regional standard approach
+    loss: nse_star
+    output: exp
+    init: pytorch
+    exclude_static: [relative_travel_time]         # 0 for every whole watershed
+
+  Regional-DLSTM:                                  # regional discretized approach
+    loss: nse_star
+    output: exp
+    init: pytorch
+
+  Regional-EA-LSTM-Lumped:                         # Baseline 2 (Kratzert et al. 2019: his head and initialisation)
+    loss: nse_star
+    output: linear
+    init: kratzert
+    exclude_static: [relative_travel_time]
+
+  Regional-EA-LSTM-Discretized:                    # discretized approach
+    loss: nse_star
+    output: linear
+    init: kratzert
+
+# ------------------------------------------------------------------------------------------------
+# 5. Paired comparisons: [reference, candidate], same architecture, only the discretization differs
+# ------------------------------------------------------------------------------------------------
+comparisons:
+  "Baseline 1, standard LSTM": [Local-LLSTM, Local-DLSTM]
+  "Baseline 2, EA-LSTM (literature)": [Regional-EA-LSTM-Lumped, Regional-EA-LSTM-Discretized]
+  "Regional LSTM": [Regional-LLSTM, Regional-DLSTM]

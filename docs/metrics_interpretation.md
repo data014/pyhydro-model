@@ -1,25 +1,28 @@
 # Reading the metrics files
 
-Every model run writes two Excel files with one row per gauge. The local runner (`local`) and the regional
-LSTM (`regional_seq`, `regional_api`) all use the same columns, so their results can be compared directly. This page
+Every model run writes two Excel files with one row per gauge. All six models (see [LSTM_Setup.md](LSTM_Setup.md))
+use the same columns, so their results can be compared directly. This page
 explains every column and gives simple rules for reading them.
 
 ## Where the files are
 
 | run | folder (in `outputs/<basin>_<name>/models/`) | files |
 |---|---|---|
-| `local` | `local/` | `LLSTM_metrics_seeds.xlsx`, `LLSTM_metrics_ens.xlsx`, and the same for `DLSTM` |
-| `regional --inputs seq` | `regional_seq/` | `LLSTM-regional-seq_metrics_seeds.xlsx`, `LLSTM-regional-seq_metrics_ens.xlsx` |
-| `regional --inputs api` | `regional_api/` | `LLSTM-regional-api_metrics_seeds.xlsx`, `LLSTM-regional-api_metrics_ens.xlsx` |
+| Local-LLSTM, Local-DLSTM | `Local-LLSTM_<strategy>/`, `Local-DLSTM_<strategy>/` | `LLSTM_metrics_*.xlsx`, `DLSTM_metrics_*.xlsx` |
+| Regional-LLSTM, Regional-DLSTM | `Regional-LLSTM_<strategy>/`, `Regional-DLSTM_<strategy>/` | `LLSTM-regional-seq_metrics_*.xlsx`, `DLSTM-regional_metrics_*.xlsx` |
+| Regional-EA-LSTM-Lumped, -Discretized | `Regional-EA-LSTM-Lumped_<strategy>/`, `Regional-EA-LSTM-Discretized_<strategy>/` | `EALSTM-regional-lumped_metrics_*.xlsx`, `EALSTM-regional-discretized_metrics_*.xlsx` |
+
+`<strategy>` is the learning-rate strategy, `fixed` or `plateau`; `*` is `seeds` or `ens`. Runs from before
+`configs/experiments.yaml` are in `local_…/` and `regional_…/` folders and have no `nse_star` or `scored_epoch`.
 
 Each file has one sheet, `metrics`. The seeds file also has an `errors` sheet if a gauge or seed failed. The cells
 of a failed run are empty.
 
 ## How the numbers are made
 
-1. Each model is trained once per seed (default seeds 1–5) on the **train** period (1985-06-01 – 1996-05-31) for a
-   fixed number of epochs. The final epoch is kept. There is no validation set.
-2. The final model then predicts every day of the train period and the **test** period (1996-06-01 – 2006-05-31)
+1. Each model is trained once per seed (default seeds 1–5) on the **train** period (1985-06-01 – 2000-05-31) for a
+   fixed number of epochs. The epoch with the best training score is kept. There is no validation set.
+2. That model then predicts every day of the train period and the **test** period (2000-06-01 – 2010-05-31)
    **once**. The test years are never used to choose anything.
 3. The predictions are compared with the observed discharge on days that have an observation.
 
@@ -32,6 +35,7 @@ number to quote for "how good is this model on this gauge".
 ```
 <split>_<metric>_<seed>          e.g. test_nse_s3, train_pbias_ens
 test_<band>_<metric>_<seed>      e.g. test_fhv_nse_s1, test_flv_mae_ens
+scored_epoch_<seed>              e.g. scored_epoch_s2
 train_hnse_<seed>                e.g. train_hnse_s2
 ```
 
@@ -41,12 +45,12 @@ train_hnse_<seed>                e.g. train_hnse_s2
 - Every row starts with `Gauge_ID`, `name` and `area_km2` (km²).
 
 **Seeds file** (`_metrics_seeds.xlsx`), for each seed `s1..sN`:
-`train_nse`, `train_mae`, `train_pbias`, `test_nse`, `test_mae`, `test_pbias`, `test_fhv_nse`, `test_fhv_mae`,
-`test_flv_nse`, `test_flv_mae`, `train_hnse`.
+`train_nse`, `train_nse_star`, `train_mae`, `train_pbias`, `test_nse`, `test_nse_star`, `test_mae`, `test_pbias`,
+`test_fhv_nse`, `test_fhv_mae`, `test_flv_nse`, `test_flv_mae`, `scored_epoch`, `train_hnse`.
 
-**Ensemble file** (`_metrics_ens.xlsx`): the same with `_ens`, without `train_hnse`:
-`train_nse_ens`, `train_mae_ens`, `train_pbias_ens`, `test_nse_ens`, `test_mae_ens`, `test_pbias_ens`,
-`test_fhv_nse_ens`, `test_fhv_mae_ens`, `test_flv_nse_ens`, `test_flv_mae_ens`.
+**Ensemble file** (`_metrics_ens.xlsx`): the same with `_ens`, without the two epochs:
+`train_nse_ens`, `train_nse_star_ens`, `train_mae_ens`, `train_pbias_ens`, `test_nse_ens`, `test_nse_star_ens`,
+`test_mae_ens`, `test_pbias_ens`, `test_fhv_nse_ens`, `test_fhv_mae_ens`, `test_flv_nse_ens`, `test_flv_mae_ens`.
 
 ## The metrics
 
@@ -58,6 +62,16 @@ $$\mathrm{NSE} = 1 - \frac{\sum (Q_\text{sim} - Q_\text{obs})^2}{\sum (Q_\text{o
   **Below 0** means it is worse than that.
 - Squared errors are dominated by the big flows, so NSE mostly tells you how well the **floods** are reproduced.
 - Rule of thumb: above 0.5 is acceptable, above 0.65 is good, above 0.75 is very good (see the table below).
+
+### NSE\*: one minus the NSE\* loss (no unit)
+
+$$\mathrm{NSE}^* = 1 - \frac{1}{n}\sum \frac{(q_\text{sim} - q_\text{obs})^2}{(\sigma_\text{train} + 0.1)^2}$$
+
+- $q$ is the specific discharge (mm/day) and $\sigma_\text{train}$ the standard deviation of the gauge's **training**
+  record. The fraction is the regional models' training loss (Kratzert et al. 2019).
+- **1** is a perfect fit and higher is better, as for NSE. On the training days it is close to the NSE.
+- On the **test** days the two can differ a lot, because NSE\* still divides by the training variability. In a drier
+  test period the errors are small against it, so NSE\* can look good while the NSE is poor. Judge models by the NSE.
 
 ### MAE: mean absolute error (m³/s)
 
@@ -94,6 +108,11 @@ Reading notes:
   variance. A **negative `test_flv_nse` is common** even for a good model. Use `test_flv_mae` for low flows first.
 - A cell is empty (NaN) when the band has fewer than 2 test days, or when every observed value in it is the same
   (for example a river that is dry at 0 m³/s on every low-flow day).
+
+### scored_epoch: the epoch behind the scores (seeds file only)
+
+- The epoch whose weights made the predictions: the one with the best training score, or the last epoch if
+  `checkpoint: final` is set. With the default monitor (`median_nse`) it equals `train_hnse`.
 
 ### train_hnse: best training epoch (seeds file only)
 

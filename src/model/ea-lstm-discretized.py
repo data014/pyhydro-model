@@ -1,18 +1,18 @@
 """Regional EA-LSTM, discretized: one model for the mini-catchments of every selected gauge, summed at each gauge.
 
 Same data, splits, batches ((gauge, day) pairs, each the sum of its gauge's minis), memory chunks, NSE* loss and
-evaluation as the regional DLSTM (model.regional_dlstm, which trains it). The settings and inputs come from a YAML
-(model.ealstm): the block discretized.<variant> lists the dynamic and static inputs, discretized.memory the limits.
+evaluation as the regional DLSTM (model.regional_dlstm, which trains it). Experiment Regional-EA-LSTM-Discretized of
+configs/experiments.yaml: does the discretization improve the literature-based EA-LSTM (Regional-EA-LSTM-Lumped)?
 
     --variant ealstm   EA-LSTM: statics -> input gate only           (default)
     --variant concat   LSTM, statics appended to the inputs of every day (the regional DLSTM)
     --variant none     LSTM without statics
 
-Outputs as model.regional_dlstm, in outputs/<basin_id>_<name>/models/regional_<variant>_discretized[_<run_tag>]/ with
-the prefix EALSTM- | LSTM-static- | LSTM-regional-discretized: _metrics_seeds.xlsx, _metrics_ens.xlsx,
-_S<seed>_final.pt, _S<seed>_history.csv, _config.json, _rows.csv, _predictions.parquet, plots/.
+Outputs as model.regional_dlstm, in outputs/<basin_id>_<name>/models/Regional-EA-LSTM-Discretized_<lr strategy>[_<run_tag>]/
+(_concat, _none: before the tag), prefix EALSTM- | LSTM-static- | LSTM-regional-discretized: _metrics_seeds.xlsx, _metrics_ens.xlsx,
+_S<seed>_best.pt, _S<seed>_final.pt, _S<seed>_history.csv, _S<seed>_summary.json, _config.json, _rows.csv, _predictions.parquet, plots/.
 
-    python -m model.ea-lstm-discretized --basin 04 --phase all               # configs/ealstm_kratzert.yaml, EA-LSTM
+    python -m model.ea-lstm-discretized --basin 04 --phase all               # configs/experiments.yaml, EA-LSTM
     python -m model.ea-lstm-discretized --basin 04 --phase all --variant concat
     python -m model.ea-lstm-discretized --basin 04 --phase all --epochs 1 --seeds 1 --run-tag timing
 """
@@ -31,9 +31,9 @@ class EALSTMDiscretizedRunConfig(EAOptions, RegionDLSTMRunConfig):
         self.check_options()
 
     def gauge_config(self, model_name, station_code, seed):
-        """model.regional_dlstm's gauge Config with this run's inputs."""
+        """model.regional_dlstm's gauge Config under this model's name."""
         return replace(RegionDLSTMRunConfig.gauge_config(self, model_name, station_code, seed),
-                       model_name=self.model_label, **self.ea_settings())
+                       model_name=self.model_label)
 
 
 def main(argv=None):

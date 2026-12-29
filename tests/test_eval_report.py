@@ -57,7 +57,7 @@ def test_metrics_table_columns_and_files(tmp_path):
     masks = {"train": observed <= 5, "test": observed > 5}
     row, _ = gauge_row(observed, masks, {1: observed * 1.1}, {1: 4}, low=2.0, high=9.0)   # seed 2 failed
     table = metrics_table(["A", "B"], {"A": "a"}, {"A": 10.0}, {"A": row}, n_seeds=2)
-    assert per_seed_columns(2)[:4] == ["train_nse_s1", "train_nse_s2", "train_mae_s1", "train_mae_s2"]
+    assert per_seed_columns(2)[:4] == ["train_nse_s1", "train_nse_s2", "train_nse_star_s1", "train_nse_star_s2"]
     assert per_seed_columns(2)[-2:] == ["train_hnse_s1", "train_hnse_s2"]
     assert table.columns.tolist() == ID_COLUMNS + per_seed_columns(2) + ENS_COLUMNS
     assert table.loc[0, "train_hnse_s1"] == 4 and pd.isna(table.loc[0, "test_nse_s2"])

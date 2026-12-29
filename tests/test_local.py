@@ -19,6 +19,7 @@ from model.local import (  # noqa: E402
 from model.settings import Config  # noqa: E402
 from model.target import build_target  # noqa: E402
 
+INPUTS = ["prcp(mm/day)", "tmin(C)", "tmax(C)", "pet(mm/day)"]
 PERIOD = ("2000-01-01", "2000-01-10")        # 10 days
 # the availability window is start_date .. the later period end = PERIOD
 WINDOW = dict(start_date=PERIOD[0], train_period=(PERIOD[0], "2000-01-05"), test_period=("2000-01-06", PERIOD[1]))
@@ -117,7 +118,7 @@ def test_api_k_flag_adds_api_inputs_to_the_gauge_config():
     _, run_cfg = parse_args(["--basin", "4", "--api-k", "0.85", "0.995"])
     cfg = run_cfg.gauge_config("LLSTM", "001-X", seed=1)
     assert run_cfg.api_k == (0.85, 0.995) and cfg.api_k == [0.85, 0.995]
-    assert cfg.dynamic_feature_names == ["prcp(mm/day)", "tmax(C)", "tmin(C)"]
+    assert cfg.dynamic_feature_names == INPUTS
     assert parse_args(["--basin", "4"])[1].gauge_config("LLSTM", "001-X", seed=1).api_k == []
     with pytest.raises(AssertionError):
         LocalRunConfig(basin="4", api_k=(1.0,))
@@ -126,14 +127,14 @@ def test_api_k_flag_adds_api_inputs_to_the_gauge_config():
         RegionRunConfig(basin="4", api_k=(0.9,))                 # regional: --inputs api instead
 
 
-def test_kratzert_defaults_inputs_forget_bias_and_lr_schedule():
+def test_default_inputs_forget_bias_and_lr_schedule():
     from model.model import DiscretizedLSTM
-    from model.training import lr_at
+    from model.schedule import lr_at
 
     cfg = LocalRunConfig(basin="4").gauge_config("LLSTM", "001-X", seed=1)
-    assert cfg.dynamic_feature_names == ["prcp(mm/day)", "tmax(C)", "tmin(C)"] and cfg.api_k == []
+    assert cfg.dynamic_feature_names == INPUTS and cfg.api_k == []
     assert (cfg.initial_forget_bias, cfg.gradient_clip_norm, cfg.warmup_days) == (5.0, 1.0, 364)
-    assert [lr_at(cfg.lr_schedule, e) for e in (1, 10, 11, 25, 26, 30, 100)] == \
+    assert [lr_at(cfg.lr_schedule, e) for e in (1, 15, 16, 30, 31, 45, 100)] == \
         [1e-3, 1e-3, 5e-4, 5e-4, 1e-4, 1e-4, 1e-4]
     model = DiscretizedLSTM(3, 0, 8, [], 0.3, "sum", [1.0], 1.0, cfg.initial_forget_bias, "exp")
     forget = model.encoder.bias_hh_l0[8:16] + model.encoder.bias_ih_l0[8:16]
@@ -142,7 +143,7 @@ def test_kratzert_defaults_inputs_forget_bias_and_lr_schedule():
 
 def test_periods_in_any_order_and_any_length():
     default = LocalRunConfig(basin="4").gauge_config("LLSTM", "001-X", seed=1)
-    assert (default.start_date, default.end_date) == ("1985-06-01", "2006-05-31")      # unchanged defaults
+    assert (default.start_date, default.end_date) == ("1985-06-01", "2010-05-31")      # the defaults
     swap = LocalRunConfig(basin="4", train_period=("1996-06-01", "2006-05-31"),
                           test_period=("1986-06-01", "1996-05-31")).gauge_config("LLSTM", "001-X", seed=1)
     assert (swap.start_date, swap.end_date) == ("1986-06-01", "2006-05-31")
@@ -220,7 +221,8 @@ def test_eval_every_scores_some_epochs_and_never_changes_the_weights():
     from types import SimpleNamespace
     from model.features import ModelInputs
     from model.model import DiscretizedLSTM
-    from model.training import eval_due, fit_fixed_epochs
+    from model.schedule import eval_due
+    from model.training import fit_fixed_epochs
 
     assert [e for e in range(1, 13) if eval_due(e, 12, 5)] == [5, 10, 12]
     assert [e for e in range(1, 13) if eval_due(e, 12, 0)] == [12]
@@ -239,7 +241,7 @@ def test_eval_every_scores_some_epochs_and_never_changes_the_weights():
     def run(every):
         torch.manual_seed(0)
         model = DiscretizedLSTM(2, 0, 8, [], 0.3, "sum", [1.0], 1.0, 3.0, "exp", num_layers=2)
-        cfg = Config(seq_length=seq, batch_size=16, train_eval_every=every)
+        cfg = Config(seq_length=seq, batch_size=16, train_eval_every=every, checkpoint="final")
         return fit_fixed_epochs(model, inputs, target, cfg, epochs=7, verbose=False)
 
     (every_epoch, h1), (last_only, h0) = run(1), run(0)

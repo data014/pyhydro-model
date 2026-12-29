@@ -98,7 +98,9 @@ class RegionalRun:
         return list(self.data.unit_ids)
 
     def seed_file(self, seed) -> Path:
-        return self.run_dir / f"{self.label}_S{seed}_final.pt"
+        """The weights the run scored: its best training epoch, or the final epoch (every run before `checkpoint`)."""
+        kind = "best" if self.saved["config"].get("checkpoint") == "best_train" else "final"
+        return self.run_dir / f"{self.label}_S{seed}_{kind}.pt"
 
 
 def load_run(run_dir=DEFAULT_RUN_DIR, outputs_dir=OUTPUTS_DIR, allow_data_change=False) -> RegionalRun:

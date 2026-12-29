@@ -1,13 +1,11 @@
 """Regional DLSTM: one DiscretizedLSTM shared by the mini-catchments of every selected gauge of a basin.
 
 The regional counterpart of the local DLSTM (model.local --models DLSTM), trained like the regional LLSTM
-(model.regional): the same selection, train / test splits with no validation set, exactly `epochs` epochs, final
-epoch kept, and 256 random observed training (gauge, day) pairs per optimiser step with the NSE* loss.
+(model.regional): the same selection, train / test splits with no validation set, exactly `epochs` epochs, the
+best epoch by training score kept, and 256 random observed training (gauge, day) pairs per optimiser step with the NSE* loss.
 
-Settings match the local DLSTM run models/local_dlstm-h256b256/ (they are this runner's defaults): 365-day windows
-of prcp, tmax, tmin (no pet), the mini statics of settings.Config.static_features, 1 x 256 LSTM, dropout 0.3,
-forget bias 5, clip 1, no weight decay, lr 1e-3 -> 5e-4 (epoch 11) -> 1e-4 (epoch 26), 30 epochs, batch 256,
-seeds 1-5, training NSE every 5 epochs.
+Experiment Regional-DLSTM of configs/experiments.yaml (model.experiment_config): settings, periods, features, learning-
+rate strategy and memory limits come from there, the same as for the other five models.
 
 What is regional: every gauge g is the sum of its minis, Q_g(d) = sum_i q_i(d) A_i / 86.4 (q_i in mm/day), as in
 the local DLSTM, but one set of weights serves every gauge. The units are (gauge, mini) memberships, so a mini
@@ -21,23 +19,25 @@ else the CPU. GPU: this process may use at most min(--gpu-max-gb, free - --gpu-r
 torch.cuda.set_per_process_memory_fraction). RAM: at least --ram-reserve-gb stays free. `chunk_seqs` is measured
 once per run (a probe forward + backward on the GPU, an estimate on the CPU) and written to training_config.json.
 
-Outputs, overwritten by each run, in outputs/<basin_id>_<name>/models/regional_dlstm[_<run_tag>]/:
+Outputs, overwritten by each run, in outputs/<basin_id>_<name>/models/Regional-DLSTM_<lr strategy>[_<run_tag>]/:
     DLSTM-regional_metrics_seeds.xlsx, DLSTM-regional_metrics_ens.xlsx    as model.regional
-    DLSTM-regional_S<seed>_final.pt, DLSTM-regional_S<seed>_history.csv
+    DLSTM-regional_S<seed>_best.pt, _final.pt, _history.csv, _summary.json    as model.regional
     DLSTM-regional_config.json          gauges, areas, loss weights, scalers, input names, Config
     DLSTM-regional_rows.csv             the (gauge, mini) rows with their raw statics
     DLSTM-regional_predictions.parquet  test days: date, Gauge_ID, observed, predicted per seed and the ensemble
     plots/                              as model.regional
 
-Stage 2: `_final.pt` loads into a single-gauge DLSTM with `load_state_dict(state, strict=False)` after dropping the
+Stage 2: `_best.pt` loads into a single-gauge DLSTM with `load_state_dict(state, strict=False)` after dropping the
 `to_cms` buffer. Scale its inputs with the saved regional scalers.
 
-    python -m model.regional_dlstm --basin 04 --phase all --run-tag h256b256        # -> models/regional_dlstm_h256b256/
-    python -m model.regional_dlstm --basin 04 --phase all --epochs 2 --seeds 1 --run-tag smoke
+    python -m model.regional_dlstm --basin 04                                       # configs/experiments.yaml
+    python -m model.regional_dlstm --basin 04 --epochs 2 --seeds 1 --run-tag smoke
 """
 import argparse
+import copy
 import time
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -49,39 +49,46 @@ from sklearn.preprocessing import StandardScaler
 
 from .data import load_gauge_data
 from .eval_report import flow_thresholds, median_line, metrics_table, write_metrics
+from .experiment_config import CONFIG_FILE, build_run_config, model_settings
 from .features import apply_scaler, build_dynamic_inputs
 from .local import (
     SELECTED_FILE,
     LocalRunConfig,
     best_epoch,
+    check_features,
     parse_args,
     remove_stale,
     seed_everything,
     select_gauges,
     write_json,
+    write_run_record,
 )
 from .model import DiscretizedLSTM
 from .outliers import treat_outliers
 from .regional import (
     LOSS_NAMES,
+    MONITOR_COLUMN,
+    NOT_SCORED,
     RegionData,
     RegionRunConfig,
     RegionTarget,
-    gauge_metrics,
     loss_weights,
+    nse_star_factors,
     pooled_yield,
     pair_windows,
     region_loss,
     region_rows,
+    train_scores,
     write_plots,
     write_predictions,
 )
+from .schedule import TrainingMonitor, eval_due
 from .target import build_target
-from .training import DEVICE, PREDICT_SEQUENCES, eval_due, lr_at, set_lr
+from .training import DEVICE, PREDICT_SEQUENCES, set_lr
 
 MODEL_LABEL = "DLSTM-regional"
 FOLDER = "regional_dlstm"
-LR_SCHEDULE = {1: 1e-3, 11: 5e-4, 26: 1e-4}     # the local DLSTM run's schedule (Kratzert et al. 2019)
+REGIONAL_DLSTM = model_settings("Regional-DLSTM")   # configs/experiments.yaml
 GB = 1024 ** 3
 PROBE_SEQUENCES = 256                           # sequences of the GPU memory probe
 CHUNK_SAFETY = 0.8                              # use at most this share of the measured headroom per chunk
@@ -89,22 +96,13 @@ CHUNK_SAFETY = 0.8                              # use at most this share of the 
 
 @dataclass
 class RegionDLSTMRunConfig(RegionRunConfig):
-    # the local DLSTM run's settings (models/local_dlstm-h256b256/training_config.json)
-    start_date: str = "1985-06-01"
-    train_period: tuple = ("1985-06-01", "1995-05-31")
-    test_period: tuple = ("1995-06-01", "2005-05-31")
-    epochs: int = 30
-    batch_size: int = 256                       # (gauge, day) pairs per optimiser step
-    seq_length: int = 365
-    hidden_size: int = 256
-    num_layers: int = 1
-    dropout: float = 0.3
-    eval_every: int = 5
     models: tuple = ("DLSTM",)
+    static_features: dict = field(default_factory=lambda: copy.deepcopy(REGIONAL_DLSTM["static_features"]))
+    loss: str = REGIONAL_DLSTM["loss"]
     # memory limits
-    gpu_reserve_gb: float = 2.0                 # keep at least this much GPU memory free
-    gpu_max_gb: float = 20.0                    # use at most this much GPU memory
-    ram_reserve_gb: float = 2.0                 # keep at least this much RAM free
+    gpu_reserve_gb: float = REGIONAL_DLSTM["gpu_reserve_gb"]   # keep at least this much GPU memory free
+    gpu_max_gb: float = REGIONAL_DLSTM["gpu_max_gb"]           # use at most this much GPU memory
+    ram_reserve_gb: float = REGIONAL_DLSTM["ram_reserve_gb"]   # keep at least this much RAM free
 
     def __post_init__(self):
         LocalRunConfig.__post_init__(self)
@@ -120,13 +118,11 @@ class RegionDLSTMRunConfig(RegionRunConfig):
 
     @property
     def run_dir(self):
-        return self.folder(FOLDER)
+        return self.run_folder(FOLDER)
 
     def gauge_config(self, model_name, station_code, seed):
-        """model.local's DLSTM Config of one gauge (minis, 3 forcings, mini statics) with the pinned lr schedule."""
-        cfg = LocalRunConfig.gauge_config(self, "DLSTM", station_code, seed)
-        return replace(cfg, model_name=MODEL_LABEL,
-                       lr_schedule=dict(self.config_overrides.get("lr_schedule", LR_SCHEDULE)))
+        """model.local's DLSTM Config of one gauge (minis and their statics)."""
+        return replace(LocalRunConfig.gauge_config(self, "DLSTM", station_code, seed), model_name=MODEL_LABEL)
 
 
 # ----------------------------------------------------------------------------------------------------------
@@ -426,12 +422,14 @@ def predict_region_dlstm(model, inputs, days, chunk_seqs):
     return predicted
 
 
-def fit_region_dlstm(model, inputs, target, cfg, epochs, weights, gauge_to_cms, loss_name, chunk_seqs):
-    """Train for exactly `epochs` epochs on every observed training (gauge, day) pair; keep the final epoch.
+def fit_region_dlstm(model, inputs, target, cfg, epochs, weights, gauge_to_cms, loss_name, chunk_seqs, monitor=None):
+    """Train for exactly `epochs` epochs on every observed training (gauge, day) pair; training scores, learning rate
+    and kept checkpoint as in `regional.fit_region`.
     Each batch of `cfg.batch_size` pairs runs in chunks of at most `chunk_seqs` sequences, gradients accumulated;
     out of GPU memory, the batch is redone in smaller chunks and the smaller size is kept from then on (history
-    column chunk_seqs, so the caller can keep it too). Every `cfg.train_eval_every` epochs and after the last, logs
-    the training NSE over gauges. -> (model, history)."""
+    column chunk_seqs, so the caller can keep it too). -> (model, history)."""
+    monitor = monitor or TrainingMonitor(cfg)
+    stars = nse_star_factors(target, gauge_to_cms)
     train_mask = target.split_masks["train"]
     test_mask = target.split_masks.get("test")
     assert test_mask is None or not (train_mask & test_mask).any(), "training days overlap the test split"
@@ -443,15 +441,15 @@ def fit_region_dlstm(model, inputs, target, cfg, epochs, weights, gauge_to_cms, 
     weight = torch.as_tensor(weights, device=device)
     counts = inputs.counts.cpu().numpy()
     pairs = np.argwhere(train_mask)                                                      # [P, 2] (gauge, day)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr_at(cfg.lr_schedule, 1), weight_decay=cfg.weight_decay)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=monitor.schedule.lr(1), weight_decay=cfg.weight_decay)
 
     history, start_time = [], time.time()
     print(f"{len(pairs):,} training pairs | batch {cfg.batch_size} | ~{counts[pairs[:, 0]].mean():.0f} minis per "
           f"pair | chunks of <= {chunk_seqs} sequences | seq_length {cfg.seq_length} | "
           f"{int(np.ceil(len(pairs) / cfg.batch_size))} steps/epoch | {epochs} epochs | loss {loss_name} | "
-          f"lr {cfg.lr_schedule} | weight decay {cfg.weight_decay} | device {device}")
+          f"lr {cfg.lr_strategy} {cfg.lr_schedule} | weight decay {cfg.weight_decay} | device {device}")
     for epoch in range(1, epochs + 1):
-        set_lr(optimizer, lr_at(cfg.lr_schedule, epoch))
+        set_lr(optimizer, monitor.start(epoch))
         model.train()
         losses = []
         order = torch.randperm(len(pairs)).numpy()
@@ -485,21 +483,17 @@ def fit_region_dlstm(model, inputs, target, cfg, epochs, weights, gauge_to_cms, 
             optimizer.step()
             losses.append(batch_loss)
 
-        scored = {"median_train_nse": np.nan, "mean_train_nse": np.nan, "median_train_mae": np.nan}
+        scored = NOT_SCORED
         if eval_due(epoch, epochs, cfg.train_eval_every):
-            train_scores = gauge_metrics(predict_region_dlstm(model, inputs, eval_days, chunk_seqs), target, "train")
-            gauge_nse, gauge_mae = train_scores["nse"].to_numpy(), train_scores["mae"].to_numpy()
-            scored = {"median_train_nse": float(np.nanmedian(gauge_nse)),
-                      "mean_train_nse": float(np.nanmean(gauge_nse)),
-                      "median_train_mae": float(np.nanmedian(gauge_mae))}
+            scored = train_scores(predict_region_dlstm(model, inputs, eval_days, chunk_seqs), target, stars)
         history.append({"epoch": epoch, "loss": float(np.mean(losses)), **scored,
-                        "lr": optimizer.param_groups[0]["lr"], "chunk_seqs": chunk_seqs,
+                        **monitor.end(epoch, scored[MONITOR_COLUMN[cfg.monitor]], model), "chunk_seqs": chunk_seqs,
                         "seconds": round(time.time() - start_time, 1)})
         nse_text = ("(not scored)" if np.isnan(scored["median_train_nse"]) else
                     f"train NSE median {scored['median_train_nse']:6.3f}, mean {scored['mean_train_nse']:6.3f}")
         print(f"  epoch {epoch:3d} | loss {history[-1]['loss']:8.4f} | {nse_text} | {time.time() - start_time:5.0f}s"
               f"{gpu_use_text()}")
-    return model, pd.DataFrame(history)
+    return monitor.finish(model), pd.DataFrame(history)
 
 
 def gpu_use_text() -> str:
@@ -519,7 +513,7 @@ def gpu_use_text() -> str:
 # ----------------------------------------------------------------------------------------------------------
 
 def train_region_dlstm(run_cfg: RegionDLSTMRunConfig) -> pd.DataFrame:
-    """Load the region once; per seed train, then predict the train and test days once with the final weights.
+    """Load the region once; per seed train, then predict the train and test days once with the kept weights.
     Writes weights, the two metrics files, test predictions and plots."""
     selected_path = run_cfg.run_dir / SELECTED_FILE
     if not selected_path.exists():
@@ -528,6 +522,7 @@ def train_region_dlstm(run_cfg: RegionDLSTMRunConfig) -> pd.DataFrame:
     seeds_path, ens_path = run_cfg.metrics_path("DLSTM", "seeds"), run_cfg.metrics_path("DLSTM", "ens")
     for path in (seeds_path, ens_path):
         remove_stale(path)
+    run_cfg = check_features(run_cfg, "mini", gauge_ids)
     budget = memory_budget(run_cfg)                                  # before anything goes to the GPU
 
     data, target, stack, errors = load_mini_region(run_cfg, gauge_ids)
@@ -538,6 +533,7 @@ def train_region_dlstm(run_cfg: RegionDLSTMRunConfig) -> pd.DataFrame:
     inputs = inputs.to(DEVICE)
     gauge_to_cms = data.unit_area_km2 / 86.4
     weights = loss_weights(target, gauge_to_cms, cfg.output_activation)
+    stars = nse_star_factors(target, gauge_to_cms)
 
     seed_everything(run_cfg.seeds[0])                                # a throwaway model sizes the chunks
     probe = build_region_dlstm(inputs, stack, data, target, cfg, run_cfg.model_class).to(DEVICE)
@@ -546,15 +542,11 @@ def train_region_dlstm(run_cfg: RegionDLSTMRunConfig) -> pd.DataFrame:
     if DEVICE.type == "cuda":
         torch.cuda.empty_cache()
 
-    write_json(run_cfg.run_dir / "training_config.json", {
-        **{f.name: getattr(run_cfg, f.name) for f in fields(run_cfg)},
-        "availability_period": run_cfg.availability_period, "dynamic_inputs": inputs.dynamic_names,
-        "static_inputs": stack.static_names, "lr_schedule": cfg.lr_schedule,
-        "initial_forget_bias": cfg.initial_forget_bias, "gradient_clip_norm": cfg.gradient_clip_norm,
-        "gauges": data.unit_ids, "n_rows": stack.n_rows, "chunk_seqs": chunk_seqs, "memory": budget,
-        "memory_note": "each batch of (gauge, day) pairs is split into chunks of whole pairs of at most chunk_seqs "
-                       "mini sequences, gradients accumulated over the chunks (same gradient as the whole batch)",
-        "torch": torch.__version__, "device": str(DEVICE)})
+    write_run_record(
+        run_cfg, cfg, static_inputs=stack.static_names, model_name=run_cfg.model_label, gauges=gauge_ids,
+        n_rows=stack.n_rows, chunk_seqs=chunk_seqs, memory=budget,
+        memory_note="each batch of (gauge, day) pairs is split into chunks of whole pairs of at most chunk_seqs "
+                    "mini sequences, gradients accumulated over the chunks (same gradient as the whole batch)")
     after_warmup = np.arange(data.n_days) >= cfg.warmup_days
     days = np.flatnonzero(np.isin(data.split_of_day, ["train", "test"]) & after_warmup)
     test_days = days[data.split_of_day[days] == "test"]
@@ -578,15 +570,15 @@ def train_region_dlstm(run_cfg: RegionDLSTMRunConfig) -> pd.DataFrame:
         "static_scaler": ({"mean": inputs.static_scaler.mean_.tolist(), "scale": inputs.static_scaler.scale_.tolist()}
                           if inputs.static_scaler is not None else None),
         "chunk_seqs": chunk_seqs, "skipped_gauges": errors,
-        "note": "final-epoch weights; no validation set; the train and test days are predicted once after "
-                "training, for metrics only. Rows (gauge, mini) and their raw statics: _rows.csv. Stage 2: drop "
+        "note": f"weights scored: {cfg.checkpoint} by training {cfg.monitor}; no validation set; the train and test days "
+                "are predicted once after training, for metrics only. Rows (gauge, mini) and their raw statics: _rows.csv. Stage 2: drop "
                 "the to_cms buffer, load into a single-gauge DLSTM, scale inputs with the saved scalers.",
         "config": vars(cfg)})
 
     names = dict(zip(data.unit_ids, data.gauge_names))
     areas = dict(zip(data.unit_ids, data.unit_area_km2.round(1)))
     n_seeds = len(run_cfg.seeds)
-    predictions, hnse, histories = {}, {}, {}
+    predictions, hnse, histories, epochs = {}, {}, {}, {}
     print(f"\ntraining {run_cfg.model_label} on {data.n_units} gauges ({stack.n_rows} mini rows) x seeds "
           f"{list(run_cfg.seeds)}: {cfg.num_layers} x {cfg.hidden_size} LSTM, dropout {cfg.dropout}, "
           f"{run_cfg.epochs} epochs, batch {cfg.batch_size} pairs, train {run_cfg.train_period}; test "
@@ -597,34 +589,36 @@ def train_region_dlstm(run_cfg: RegionDLSTMRunConfig) -> pd.DataFrame:
             seed_everything(seed)
             model = build_region_dlstm(inputs, stack, data, target, replace(cfg, random_seed=seed),
                                        run_cfg.model_class)
+            monitor = TrainingMonitor(cfg)
             model, history = fit_region_dlstm(model, inputs, target, cfg, run_cfg.epochs, weights, gauge_to_cms,
-                                              run_cfg.loss, chunk_seqs)
+                                              run_cfg.loss, chunk_seqs, monitor)
             chunk_seqs = int(history["chunk_seqs"].iloc[-1])       # smaller after an out of memory: keep it
         except Exception as error:
             print(f"FAILED seed {seed}: {error!r}")
             errors.append({"Gauge_ID": None, "seed": seed, "error": repr(error)})
             continue
-        torch.save({k: v.detach().cpu() for k, v in model.state_dict().items()}, f"{run_cfg.stem(seed)}_final.pt")
-        history.to_csv(f"{run_cfg.stem(seed)}_history.csv", index=False)
-        histories[seed] = history
+        monitor.save(run_cfg.stem(seed), history, dynamic_inputs=inputs.dynamic_names,
+                     static_inputs=stack.static_names)
+        print(f"scored weights: epoch {monitor.scored_epoch} ({cfg.checkpoint}, training {cfg.monitor})")
+        histories[seed], epochs[i] = history, monitor.scored_epoch
         hnse[i] = best_epoch(history, "median_train_nse")
         predictions[i] = predict_region_dlstm(model, inputs, days, chunk_seqs)    # the only run over the test days
         if DEVICE.type == "cuda":
             print(f"peak GPU memory {torch.cuda.max_memory_allocated(DEVICE) / GB:.2f} GB "
                   f"(budget {budget['gpu_budget_gb']} GB)")
         del model
-        rows, _ = region_rows(data, target, {i: predictions[i]}, hnse, thresholds)
+        rows, _ = region_rows(data, target, {i: predictions[i]}, hnse, thresholds, stars, epochs)
         for split in ("train", "test"):
             print(f"seed {seed}: {split} median over gauges: " + ", ".join(
                 f"{m} {np.nanmedian([r[f'{split}_{m}_s{i}'] for r in rows.values()]):.3f}"
                 for m in ("nse", "mae", "pbias")))
-        rows, _ = region_rows(data, target, predictions, hnse, thresholds)
+        rows, _ = region_rows(data, target, predictions, hnse, thresholds, stars, epochs)
         write_metrics(seeds_path, ens_path, metrics_table(gauge_ids, names, areas, rows, n_seeds), n_seeds,
                       errors)                                                     # after every seed
 
     if not predictions:
         raise SystemExit("every seed failed; see the messages above")
-    rows, ensemble = region_rows(data, target, predictions, hnse, thresholds)
+    rows, ensemble = region_rows(data, target, predictions, hnse, thresholds, stars, epochs)
     table = metrics_table(gauge_ids, names, areas, rows, n_seeds)
     write_metrics(seeds_path, ens_path, table, n_seeds, errors)
     write_predictions(run_cfg, data, target, predictions, ensemble, test_days)
@@ -638,24 +632,28 @@ def train_region_dlstm(run_cfg: RegionDLSTMRunConfig) -> pd.DataFrame:
 # command line
 # ----------------------------------------------------------------------------------------------------------
 
+def regional_flags(defaults) -> argparse.ArgumentParser:
+    """--loss and, where the run config has them (discretized), the memory limits; defaults from the run config."""
+    flags = argparse.ArgumentParser(add_help=False)
+    flags.add_argument("--loss", choices=LOSS_NAMES, default=defaults.loss)
+    for name, text in (("gpu_reserve_gb", "GPU memory that stays free"), ("gpu_max_gb", "most GPU memory this run uses"),
+                       ("ram_reserve_gb", "RAM that stays free")):
+        if hasattr(defaults, name):
+            flags.add_argument("--" + name.replace("_", "-"), type=float, default=getattr(defaults, name),
+                               help=text + " (default %(default)s)")
+    return flags
+
+
 def main(argv=None):
     import matplotlib
     matplotlib.use("Agg")
-    defaults = RegionDLSTMRunConfig()
     own = argparse.ArgumentParser(add_help=False)
-    own.add_argument("--loss", choices=LOSS_NAMES, default=defaults.loss)
-    own.add_argument("--gpu-reserve-gb", type=float, default=defaults.gpu_reserve_gb,
-                     help="GPU memory that stays free (default %(default)s)")
-    own.add_argument("--gpu-max-gb", type=float, default=defaults.gpu_max_gb,
-                     help="most GPU memory this run uses (default %(default)s)")
-    own.add_argument("--ram-reserve-gb", type=float, default=defaults.ram_reserve_gb,
-                     help="RAM that stays free (default %(default)s)")
+    own.add_argument("--config", type=Path, default=CONFIG_FILE)
     own_args, rest = own.parse_known_args(argv)
+    defaults = build_run_config("Regional-DLSTM", own_args.config)
+    flags, rest = regional_flags(defaults).parse_known_args(rest)
     phase, base = parse_args(rest, defaults=defaults)
-    settings = {f.name: getattr(base, f.name) for f in fields(base)}
-    settings["models"] = ("DLSTM",)
-    run_cfg = RegionDLSTMRunConfig(**settings, loss=own_args.loss, gpu_reserve_gb=own_args.gpu_reserve_gb,
-                                   gpu_max_gb=own_args.gpu_max_gb, ram_reserve_gb=own_args.ram_reserve_gb)
+    run_cfg = replace(base, **vars(flags))
     print(f"{run_cfg.model_label} -> {run_cfg.run_dir} | device {DEVICE}")
     if phase in ("select", "all"):
         select_gauges(run_cfg)

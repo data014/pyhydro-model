@@ -1,9 +1,10 @@
 """Metrics tables and plots shared by the basin runners and the regional LSTM.
 
-After training, the final weights predict the train and test days once. Each gauge is scored per seed and for the
-seed ensemble (the mean of the seeds' predictions) with three metrics: nse, mae (m3/s) and pbias (%). FHV / FLV
+After training, the kept weights predict the train and test days once. Each gauge is scored per seed and for the
+seed ensemble (the mean of the seeds' predictions): nse, nse_star (1 - NSE* loss), mae (m3/s) and pbias (%). FHV / FLV
 are the nse and mae on the test days' high flows (observed >= the gauge's training 98th percentile) and low flows
-(observed <= its training 30th percentile). train_hnse is the 1-based epoch with the highest training NSE.
+(observed <= its training 30th percentile). train_hnse is the 1-based epoch with the highest training NSE,
+scored_epoch the epoch whose weights were scored (the best training checkpoint, or the last epoch).
 
 Two files per model, one row per gauge (column order: SEED_METRICS x seeds, ENS_COLUMNS):
 
@@ -20,16 +21,16 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .metrics import nse
+from .metrics import nse, nse_star
 
 PLOT_DPI = 150
 ID_COLUMNS = ["Gauge_ID", "name", "area_km2"]
-SEED_METRICS = ["train_nse", "train_mae", "train_pbias",
-                "test_nse", "test_mae", "test_pbias",
+SEED_METRICS = ["train_nse", "train_nse_star", "train_mae", "train_pbias",
+                "test_nse", "test_nse_star", "test_mae", "test_pbias",
                 "test_fhv_nse", "test_fhv_mae", "test_flv_nse", "test_flv_mae",
-                "train_hnse"]
-ENS_COLUMNS = ["train_nse_ens", "train_mae_ens", "train_pbias_ens",
-               "test_nse_ens", "test_mae_ens", "test_pbias_ens",
+                "scored_epoch", "train_hnse"]
+ENS_COLUMNS = ["train_nse_ens", "train_nse_star_ens", "train_mae_ens", "train_pbias_ens",
+               "test_nse_ens", "test_nse_star_ens", "test_mae_ens", "test_pbias_ens",
                "test_fhv_nse_ens", "test_fhv_mae_ens", "test_flv_nse_ens", "test_flv_mae_ens"]
 
 
@@ -59,10 +60,14 @@ def flow_thresholds(observed, train_mask, low_percentile, high_percentile) -> tu
     return float(low), float(high)
 
 
-def _split_columns(row, suffix, observed, masks, predicted, low, high):
+def _split_columns(row, suffix, observed, masks, predicted, low, high, star=None):
     for split in ("train", "test"):
         m = masks[split]
-        row.update({f"{split}_{k}_{suffix}": v for k, v in scores(observed[m], predicted[m]).items()})
+        split_scores = scores(observed[m], predicted[m])
+        row.update({f"{split}_{k}_{suffix}": v for k, v in split_scores.items()})
+        if star is not None:                                    # NaN where the NSE is
+            row[f"{split}_nse_star_{suffix}"] = (np.nan if np.isnan(split_scores["nse"]) else
+                                                 float(nse_star(observed[m], predicted[m], star)))
     with np.errstate(invalid="ignore"):
         bands = {"fhv": masks["test"] & (observed >= high), "flv": masks["test"] & (observed <= low)}
     for band, m in bands.items():
@@ -70,20 +75,22 @@ def _split_columns(row, suffix, observed, masks, predicted, low, high):
                     for k, v in scores(observed[m], predicted[m], ("nse", "mae")).items()})
 
 
-def gauge_row(observed, masks, predictions, hnse, low, high) -> tuple[dict, np.ndarray | None]:
+def gauge_row(observed, masks, predictions, hnse, low, high, star=None, epochs=None) -> tuple[dict, np.ndarray | None]:
     """Every metric column of one gauge, and its seed-ensemble prediction (None without predictions).
 
     observed [T]; masks {"train": [T] bool, "test": [T] bool} (observed days of each split);
-    predictions {seed position (1-based): [T]}; hnse {seed position: best epoch}; low / high flow thresholds."""
+    predictions {seed position (1-based): [T]}; hnse {seed position: best epoch}; low / high flow thresholds;
+    star: the gauge's `metrics.nse_star_factor` (None: no nse_star); epochs {seed position: epoch scored}."""
     observed = np.asarray(observed, float)
     row = {}
     for i, predicted in predictions.items():
-        _split_columns(row, f"s{i}", observed, masks, predicted, low, high)
+        _split_columns(row, f"s{i}", observed, masks, predicted, low, high, star)
+        row[f"scored_epoch_s{i}"] = (epochs or {}).get(i, np.nan)
         row[f"train_hnse_s{i}"] = hnse.get(i, np.nan)
     if not predictions:
         return row, None
     ensemble = np.mean(list(predictions.values()), axis=0)
-    _split_columns(row, "ens", observed, masks, ensemble, low, high)
+    _split_columns(row, "ens", observed, masks, ensemble, low, high, star)
     return row, ensemble
 
 
@@ -97,7 +104,7 @@ def metrics_table(gauge_ids, names, areas, rows, n_seeds) -> pd.DataFrame:
     columns = per_seed_columns(n_seeds) + ENS_COLUMNS
     table = pd.DataFrame([{"Gauge_ID": g, **rows.get(g, {})} for g in gauge_ids], columns=["Gauge_ID", *columns])
     table[columns] = table[columns].astype(float)
-    for column in seed_columns(table, "train_hnse"):
+    for column in seed_columns(table, "train_hnse") + seed_columns(table, "scored_epoch"):
         table[column] = table[column].astype("Int64")
     table.insert(1, "name", table["Gauge_ID"].map(names))
     table.insert(2, "area_km2", table["Gauge_ID"].map(areas))

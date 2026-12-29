@@ -26,13 +26,17 @@ LOGS = OUTPUTS_DIR.parent / "logs"
 PERIODS = "train 1985-06-01..1995-05-31, test 1995-06-01..2005-05-31"
 
 # old local_llstm-h256b256 (2026-12-03): its training_config.json, plus the settings.Config defaults of that day
-# that the file does not record and that have changed since (lr_schedule, outlier_action)
+# that the file does not record and that have changed since (learning rate, outlier_action, kept epoch, inputs)
 OLD_LOCAL_SETTINGS = dict(
     basin="04", availability_threshold=0.8, start_date="1985-06-01",
     train_period=("1985-06-01", "1995-05-31"), test_period=("1995-06-01", "2005-05-31"),
     epochs=30, batch_size=256, seq_length=365, hidden_size=256, num_layers=1, dropout=0.3, loss_function="nse",
     weight_decay=0.0, eval_every=5, models=("LLSTM",),
-    config_overrides={"lr_schedule": {1: 1e-3, 11: 5e-4, 26: 1e-4}, "outlier_action": "drop"})
+    lr_strategy="fixed", checkpoint="final", dynamic_feature_names=["prcp(mm/day)", "tmax(C)", "tmin(C)"],
+    static_features={"topo": ["area_km2", "elev_mean", "slope_mean", "longest_flowpath_km", "drainage_density",
+                              "relative_travel_time"], "land": ["curve_number"]},
+    config_overrides={"lr_schedule": {1: 1e-3, 11: 5e-4, 26: 1e-4}, "outlier_action": "drop",
+                      "initial_forget_bias": 5.0, "gradient_clip_norm": 1.0})
 
 
 def run_local(gauges, seeds, epochs, tag):

@@ -1,83 +1,99 @@
-# LSTM setups: hyperparameters
+# LSTM setups: the six experiments
 
-The values are the **current code defaults** in `src/model/` (`settings.Config`, `local.LocalRunConfig`,
-`regional.RegionRunConfig`). Any value with a CLI flag can be overridden per run; the run's
-`training_config.json` and `*_config.json` record what was actually used.
+Every setting lives in one file, [configs/experiments.yaml](../configs/experiments.yaml). The runners and
+`settings.Config` read their defaults from it, so change a value there and nowhere else. A command-line flag overrides
+it for one run, and each run folder keeps a copy of the file and the settings it actually used.
 
-| Setup | Runner | What one model is |
-|---|---|---|
-| Local LLSTM | `python -m model.local --models LLSTM` | one model per gauge; the gauge watershed is **one node** (lumped) |
-| Local DLSTM | `python -m model.local --models DLSTM` | one model per gauge; **one node per mini-catchment** upstream of the gauge, summed at the gauge |
-| Regional LLSTM | `python -m model.regional` | **one shared model** for all selected gauges of a basin; each gauge watershed is one node |
-| Regional DLSTM | — | **not implemented**: `regional.py` accepts `models=("LLSTM",)` only |
+```powershell
+venv_pyhydro\Scripts\python -m model.run --basin 04 --model all                          # the six models in turn
+venv_pyhydro\Scripts\python -m model.run --basin 04 --model Local-LLSTM Local-DLSTM      # some of them
+venv_pyhydro\Scripts\python -m model.run --basin 04 --model all --lr-strategy plateau    # the adaptive learning rate
+venv_pyhydro\Scripts\python -m model.compare_experiments --basin 04                      # tables of all six
+```
 
-Since regional DLSTM doesn't exist yet, the tables below cover the three implemented setups.
+## 1. Models and baselines
 
-## 1. Architecture
+| Model | Role | One model is | Nodes | Loss | Output head, init | Statics |
+|---|---|---|---|---|---|---|
+| Local-LLSTM | **Baseline 1** | one per gauge | the watershed | `nse` | exp, PyTorch | none |
+| Local-DLSTM | discretized approach | one per gauge | its mini-catchments | `nse` | exp, PyTorch | 7 |
+| Regional-LLSTM | regional standard approach | one for all gauges | the watersheds | `nse_star` | exp, PyTorch | 6 |
+| Regional-DLSTM | regional discretized approach | one for all gauges | their mini-catchments | `nse_star` | exp, PyTorch | 7 |
+| Regional-EA-LSTM-Lumped | **Baseline 2** | one for all gauges | the watersheds | `nse_star` | linear, Kratzert | 6 |
+| Regional-EA-LSTM-Discretized | discretized approach | one for all gauges | their mini-catchments | `nse_star` | linear, Kratzert | 7 |
 
-| Hyperparameter | Local LLSTM | Local DLSTM | Regional LLSTM | CLI flag |
-|---|---|---|---|---|
-| Model class | `DiscretizedLSTM`, 1 node | `DiscretizedLSTM`, N nodes (minis) | `DiscretizedLSTM`, G nodes (gauges), one shared set of weights | — |
-| Type | sequence-to-one | sequence-to-one | sequence-to-one | — |
-| LSTM layers | 1 | 1 | 1 | `--num-layers` |
-| Hidden size (cells per layer) | 64 | 64 | 64 | `--hidden-size` |
-| Head | one `Linear(H, 1)` (`head_sizes=[]`) | one `Linear(H, 1)` | one `Linear(H, 1)` | — (`Config.head_sizes`) |
-| Dropout | 0.3 on the last hidden state (between LSTM layers too, if layers > 1) | 0.3 | 0.3 | `--dropout` |
-| Initial forget-gate bias | 5.0 (f ≈ 0.993, memory half-life ≈ 100 d) | 5.0 | 5.0 | — (`Config.initial_forget_bias`) |
-| Output activation | `exp(z)`, z clamped at 10 (non-negative, no ceiling on peaks) | `exp` | `exp` | — (`Config.output_activation`) |
-| Output unit | specific discharge q (mm/day) × area/86.4 → Q (m³/s) | q per mini (mm/day), area-weighted sum over minis → gauge Q (m³/s) | q per gauge (mm/day) × A_g/86.4 → Q_g (m³/s) | — |
-| Output-bias initialisation | log of the gauge's training mean q | log of the catchment's training mean q | log of the mean over gauges of each gauge's training mean q | — |
-| Trainable parameters (H = 64) | 17,729 | 19,521 | 17,985 (seq) · 20,289 (seq + statics) · 19,009 (api) · 21,313 (api + statics) | — |
+- **Baseline 1: Local-LLSTM → Local-DLSTM.** What the discretization adds to a standard LSTM.
+- **Baseline 2: Regional-EA-LSTM-Lumped → Regional-EA-LSTM-Discretized.** Whether it also improves an architecture from
+  the literature (EA-LSTM, Kratzert et al. 2019, HESS 23, 5089–5110).
+- **What a pair shows.** Both models of a pair share the network, head, initialisation, loss and training. They differ
+  in the discretization and in `relative_travel_time`, which only exists for mini-catchments.
+- **LSTM against EA-LSTM** is not a test of the architecture alone: the head and the initialisation differ too.
+- The EA-LSTM's statics set its input gate only. The other models get them appended to the inputs of every day.
 
-Parameter count = 4H(F + H) + 8H (LSTM) + H + 1 (head), where F is the number of inputs per step.
+## 2. Data
 
-## 2. Inputs
+| Setting | Value |
+|---|---|
+| Train | 1985-06-01 – 2000-05-31 (15 years). The first 364 days only fill input windows, so 1986-05-31 is the first target |
+| Test | 2000-06-01 – 2010-05-31 (10 years), predicted once after training |
+| Validation set | none: the checkpoint and the adaptive learning rate use training scores |
+| Gauges | status "ok" and observed on more than 80 % of the days 1985-06-01 – 2010-05-31 |
+| Dynamic features | `precipitation`, `tmin`, `tmax`, `PET` |
+| Static features | topo: `area_km2`, `elev_mean`, `slope_mean`, `longest_flowpath_km`, `drainage_density`, `relative_travel_time`; land: `curve_number` |
+| Scaling | StandardScaler fitted on training days; statics across the nodes |
 
-| Hyperparameter | Local LLSTM | Local DLSTM | Regional LLSTM | CLI flag |
-|---|---|---|---|---|
-| Sequence length | 365 days (forcing of days d−364 … d predicts Q on day d, same-day forcing included) | 365 | 365 | `--seq-length` |
-| Dynamic inputs | prcp, tmax, tmin (3) | prcp, tmax, tmin (3), per mini | prcp, tmax, tmin, pet (4) | — |
-| Extra dynamic inputs | none | none | `--inputs api`: + 4 antecedent-precipitation indices of prcp, k = 0.85, 0.95, 0.98, 0.995 (half-lives ≈ 4 d to 4.5 months) → 8 per step | `--inputs seq\|api` |
-| Static inputs | off (with one node, scaled statics would all be 0) | 7 per mini: area_km2, elev_mean, slope_mean, longest_flowpath_km, drainage_density, relative_travel_time, curve_number | off by default; `--statics`: 9 per gauge: log10 area, elev_mean, slope_mean, drainage_density, longest_flowpath_km, curve_number, crops_frac, soil_awc, log1p(storage depth, mm) | `--statics` (regional only) |
-| Calendar / lag inputs | none | none | none | — |
-| Forcing source | `gauges/forcings/<code>.csv` | `forcings/<mini_id>.csv` | `gauges/forcings/<code>.csv` | — |
-| Input scaling | StandardScaler, fitted on training days | StandardScaler, fitted on training days over all minis; statics across the minis | StandardScaler, fitted on training days over all gauges; statics across the gauges | — (`Config.scale_inputs`) |
-| Target scaling | none (Q in m³/s) | none (Q in m³/s) | none (the loss works on q in mm/day) | — |
+**Choosing features.** `features` holds the selection shared by all models. `static_features` maps a category (topo,
+clim, land, soil, geol, anth) to a list of columns or to `"all"`, which takes every numeric column without gaps. A
+model's own entry can replace `dynamic_features` or `static_features`, or drop columns with `exclude_static`.
 
-## 3. Training
+- The lumped regional models exclude `relative_travel_time`: it is 0 for every whole watershed.
+- Local-LLSTM has no statics: with one node, every scaled static is 0.
+- Before training, each run checks that the configured columns exist and stops with the missing names if not.
 
-| Hyperparameter | Local LLSTM | Local DLSTM | Regional LLSTM | CLI flag |
-|---|---|---|---|---|
-| Loss (default) | `nse`: MSE on gauge Q ÷ variance of the training record of Q | `nse` | `nse_star`: mean of w_g (q̂ − q)², q in mm/day, w_g = 1 / (std_g + 0.1)² from gauge g's training days (Kratzert et al. 2019) | `--loss` |
-| Loss options | `nse`, `mse`, `mae` (m³/s) | `nse`, `mse`, `mae` | `nse_star`, `mae` (m³/s) | `--loss` |
-| Optimizer | AdamW, weight decay 0 (= Adam) | AdamW, weight decay 0 | AdamW, weight decay 0 | `--weight-decay` |
-| Learning rate | 1e-3 (epochs 1–10), 5e-4 (11–25), 1e-4 (26+) | same | same | — (`Config.lr_schedule`) |
-| Gradient clipping | global norm 1.0 | 1.0 | 1.0 | — (`Config.gradient_clip_norm`) |
-| Batch size | 256 target days | 256 target days (each day runs N mini sequences) | 256 (gauge, day) pairs, drawn across all gauges | `--batch-size` |
-| Sampling | every observed training day, reshuffled each epoch | same | every observed (gauge, day) training pair, reshuffled each epoch | — |
-| Epochs | 100 by default (`Config.max_epochs`); the usual runs pass 30 | same | 30 | `--epochs` |
-| Weights kept | final epoch (no validation set, no early stopping, no checkpoint selection) | same | same | — |
-| Training monitoring | training NSE every 5 epochs and after the last; monitoring only | same | median / mean training NSE over gauges every 5 epochs | `--eval-every` |
-| Seeds | 1, 2, 3, 4, 5 (each seeded and deterministic); metrics also given for the seed-ensemble mean | same | same | `--seeds` |
-| Device | CUDA if available, else CPU | same | same | — |
+## 3. Training, the same for all six
 
-## 4. Data, splits and evaluation
+| Setting | Value |
+|---|---|
+| Epochs, sequence length, batch size | 45, 365 days, 256 |
+| LSTM | 1 layer of 256, dropout 0.4, initial forget-gate bias 5 |
+| Optimizer | Adam, no weight decay, gradient norm clipped at 1 |
+| Seeds | 1–5, scored one by one and as an ensemble (the mean of their predictions) |
+| Weights scored on test | the epoch with the best training score (`checkpoint: best_train`), or the last epoch (`final`). Both are saved |
+| `monitor` | `median_nse` (default): median over gauges of the training NSE; for a local model, its gauge's NSE. `nse_star`: 1 − the NSE\* loss over all training days |
 
-| Setting | Local LLSTM | Local DLSTM | Regional LLSTM | CLI flag |
-|---|---|---|---|---|
-| Train period | 1985-06-01 – 1996-05-31 | same | same | `--train-start`, `--train-end` |
-| Test period | 1996-06-01 – 2006-05-31 | same | same | `--test-start`, `--test-end` |
-| Validation set | none | none | none | — |
-| First forcing day loaded | earlier period start (1985-06-01) | same | same | `--start-date` |
-| Warm-up | first seq_length − 1 days loaded are inputs only, never targets | same | same | — |
-| Gauge selection | status "ok" and observed on > 80 % of days from start-date to the later period end | same | same | `--threshold` |
-| Outlier treatment | drop training days above the 99.9th percentile of the gauge's training record; test record untreated | same | same, per gauge | — |
-| Test evaluation | final weights predict train and test once; NSE, MAE, PBIAS, plus FHV / FLV NSE and MAE on test days at or above the training 98th percentile (high flows) or at or below the 30th (low flows) | same | same, per gauge | — |
-| Outputs folder | `models/local[_<tag>]/` | `models/local[_<tag>]/` | `models/regional_seq[_static][_<tag>]/` or `regional_api…` | `--run-tag` |
+A batch is 256 target days for a local model and 256 (gauge, day) pairs for a regional one. The discretized models may
+run a batch in chunks to fit in memory (`memory`); the gradients add up to the whole batch's.
+
+## 4. Learning rate
+
+Both strategies use the same three rates, `learning_rate.stages`. Set `learning_rate.strategy` or pass `--lr-strategy`.
+
+| Strategy | 1e-3 | 5e-4 | 1e-4 |
+|---|---|---|---|
+| `fixed` (default) | epochs 1–15 | epochs 16–30 | epochs 31–45 |
+| `plateau` | from the start | after 10 epochs in a row without improvement | after 10 more |
+
+- An improvement is a gain of more than 0.001 in the monitored score over the last score that counted as one.
+- Each reduction resets the count. 1e-4 is the last rate.
+- The monitored score is a **training** score, which tends to keep rising. The plateau strategy may therefore reduce the
+  rate late or never within 45 epochs. `lr_changes` in each `_summary.json` shows what happened.
+
+## 5. Outputs
+
+Each run writes to `outputs/<basin>/models/<Model>_<strategy>[_<run tag>]/`. Local models put the per-seed files in
+`gauges/<code>/`.
+
+| File | Content |
+|---|---|
+| `*_metrics_seeds.xlsx`, `*_metrics_ens.xlsx` | train and test NSE, NSE\*, MAE and PBIAS per gauge ([how to read them](metrics_interpretation.md)) |
+| `*_S<seed>_best.pt`, `*_S<seed>_final.pt` | weights of the best training epoch and of the last one |
+| `*_S<seed>_history.csv` | per epoch: learning rate, training scores, whether it was the best so far |
+| `*_S<seed>_summary.json` | best epoch, checkpoint file, epochs at which the learning rate changed, features used |
+| `training_config.json`, `experiments.yaml` | the settings used, and the central file as it was |
 
 ## Older outputs on disk
 
 `outputs/04_krishna/models/regional_seq/` was produced by an **earlier version of the code** and doesn't match
-the defaults above. Its `LLSTM-regional-seq_config.json` records hidden size 32, a head of `[32]` (one ReLU layer),
+the settings above. Its `LLSTM-regional-seq_config.json` records hidden size 32, a head of `[32]` (one ReLU layer),
 forget bias 3.0, a constant learning rate of 5e-4, weight decay 1e-3, and the inputs prcp, tavg and pet. Rerun it
-before comparing it with the current local runs.
+before comparing it with the current runs.

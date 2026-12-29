@@ -16,6 +16,7 @@ Writes <B folder>/compare_vs_<A folder>.csv (one row per gauge) unless --no-save
 """
 import argparse
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -89,8 +90,8 @@ def compare(ens_a, ens_b, seeds_a, seeds_b, names=("A", "B"), boot=10_000) -> tu
         print(f"{name}: median train-to-test NSE drop {(df.train_nse_ens - df.test_nse_ens).median():.3f}")
 
     sa, sb = seeds_a.set_index("Gauge_ID").loc[a.index], seeds_b.set_index("Gauge_ID").loc[a.index]
-    cols = [c for c in sa.columns if c.startswith("test_nse_s")]
-    if cols == [c for c in sb.columns if c.startswith("test_nse_s")] and len(cols) > 1:
+    cols, cols_b = ([c for c in s.columns if re.fullmatch(r"test_nse_s\d+", c)] for s in (sa, sb))   # not nse_star
+    if cols == cols_b and len(cols) > 1:
         print(f"seeds: {len(cols)} | median spread of test NSE over seeds: {na} {sa[cols].std(axis=1).median():.3f}, "
               f"{nb} {sb[cols].std(axis=1).median():.3f} | single-seed runs with NSE < 0: "
               f"{na} {int((sa[cols] < 0).sum().sum())}, {nb} {int((sb[cols] < 0).sum().sum())}")

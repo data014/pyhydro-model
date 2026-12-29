@@ -59,7 +59,20 @@ What each column means, where it comes from and why it matters: [docs/variables.
 definitions are in [docs/attributes.md](docs/attributes.md), and the delineation method is in
 [docs/delineation.md](docs/delineation.md).
 
-## 4. Common fixes
+## 4. Train and compare the models
+
+All settings of the six models (periods, features, hyperparameters, learning rate) are in `configs/experiments.yaml`.
+What they are and what each comparison shows: [docs/LSTM_Setup.md](docs/LSTM_Setup.md).
+
+```powershell
+venv_pyhydro\Scripts\python -m model.run --basin 04 --model all                       # the six models in turn
+venv_pyhydro\Scripts\python -m model.run --basin 04 --model all --lr-strategy plateau # the adaptive learning rate
+venv_pyhydro\Scripts\python -m model.compare_experiments --basin 04                   # add --lr-strategy plateau for those
+```
+
+Try a basin first with a tiny run: add `--epochs 2 --seeds 1 --hidden-size 8 --run-tag smoke`.
+
+## 5. Common fixes
 
 | Symptom | What to do |
 |---|---|
@@ -68,7 +81,7 @@ definitions are in [docs/attributes.md](docs/attributes.md), and the delineation
 | `glhymps` or `grand_dams` WARN | Put `GLHYMPS\` or `GRanD_Version_1_1\` back at the data_ingestion root. Until then `geol.csv` holds ids only, or no dams are counted. |
 | Out of memory | Close other programs. A basin that doesn't fit at 30 m can run part by part: add its id to `parts.basins` (CWC sub-basins, docs/delineation.md section 7). 03 Godavari and 2A Ganga are already listed. |
 
-## 5. Settings you may change (`configs/pyhydro.yaml`)
+## 6. Settings you may change (`configs/pyhydro.yaml`)
 
 | Setting | Effect | Change it when |
 |---|---|---|

@@ -1,23 +1,21 @@
 """Stage 1 of the regional LSTM: one pretrained LLSTM shared by every selected gauge of a basin.
 
-Same setup as the local runner (selection, train / test splits with no validation set, the learning-rate schedule
-of settings.Config, exactly `epochs` epochs, final epoch kept, batch 256). Every variant reads FORCING: prcp, tmax,
-tmin, pet. Two input variants (`--inputs`), each in its own folder:
+Experiment Regional-LLSTM of configs/experiments.yaml (model.experiment_config): settings, periods, features and
+learning-rate strategy come from there. Its statics are standardised across gauges and appended to every input step
+(Kratzert et al. 2019). Same protocol as the local runner: selection, train / test splits with no validation set,
+exactly `epochs` epochs, the epoch with the best training score kept. Two ablations outside that file:
 
-    seq (default)   a 365-day SEQUENCE per target day d (as model.local) -> models/regional_seq/  LLSTM-regional-seq_*
-                    prcp, tmax, tmin, pet of days d-364 .. d  (4 per step)
-    api             seq + 4 antecedent precipitation indices API(d) = P(d) + k API(d-1), k in API_K (half-lives
-                    ~4 d to 4.5 months; Kohler & Linsley 1951)  (8 per step)
-                                                                    -> models/regional_api/  LLSTM-regional-api_*
+    --inputs api    the configured inputs + 4 antecedent precipitation indices API(d) = P(d) + k API(d-1), k in API_K
+                    (half-lives ~4 d to 4.5 months; Kohler & Linsley 1951); folder suffix _api, prefix
+                    LLSTM-regional-api
+    --statics       the statics described next instead of the configured ones; label -static, folder suffix _static
 
---statics adds 9 static attributes per gauge (STATIC_COLUMNS, gauges/attributes/): log10 area, mean elevation and
+--statics takes 9 static attributes per gauge (STATIC_COLUMNS, gauges/attributes/): log10 area, mean elevation and
 slope, drainage density, longest flow path, curve number, crop fraction, soil available water capacity and the
 reservoir storage depth log1p(storage_mm). Only fixed catchment properties: no climate statistics (clim.csv spans
-the test years) and no discharge signatures (hydro.csv describes the target). They are standardised across gauges
-and appended to every input step (Kratzert et al. 2019). Label suffix -static, folder suffix _static.
+the test years) and no discharge signatures (hydro.csv describes the target).
 
-What is regional: the gauges are stacked as the G nodes of one `DiscretizedLSTM` (one shared set of weights;
-statics only with --statics). With gauge_aggregation="area_weighted" and the sum of the areas as the "catchment",
+What is regional: the gauges are stacked as the G nodes of one `DiscretizedLSTM` (one shared set of weights). With gauge_aggregation="area_weighted" and the sum of the areas as the "catchment",
 node g's factor is A_g / 86.4, so its contribution is gauge g's discharge in m3/s (the gauge sum is not used). A
 minibatch is 256 (gauge, day) pairs drawn from every observed training pair of every gauge, and the dynamic
 StandardScaler is fitted over all gauges' training days.
@@ -29,36 +27,37 @@ Loss (`loss`):
                         the per-gauge NSE we report; the loss of NeuralHydrology's regional models
     mae                 mean |Q_hat - Q| in m3/s (big gauges dominate)
 
-Evaluation: after training, the final weights predict the train and test days once; the test years are never
-used for any choice (no checkpoint, no early stop). Each gauge is scored like in the basin runners (`eval_report`):
-train / test nse, mae, pbias per seed and for the seed-ensemble mean, test fhv / flv nse and mae (high / low flows),
+Evaluation: after training, the kept weights predict the train and test days once; the test years are never
+used for any choice (checkpoint or learning rate). Each gauge is scored like in the basin runners (`eval_report`):
+train / test nse, nse_star, mae, pbias per seed and for the seed-ensemble mean, test fhv / flv nse and mae (high / low flows),
 and train_hnse, the epoch with the best median training NSE over gauges (the same for every gauge of a seed). The
 test record is not outlier-treated. How to read them: docs/metrics_interpretation.md.
 
-Outputs, overwritten by each run, in outputs/<basin_id>_<name>/models/regional_seq/ (seq; for api the folder is
-regional_api/ and the prefix LLSTM-regional-api):
+Outputs, overwritten by each run, in outputs/<basin_id>_<name>/models/Regional-LLSTM_<lr strategy>[_<run_tag>]/:
     LLSTM-regional-seq_metrics_seeds.xlsx   one row per gauge: every metric per seed (_s1 .. _sN); sheet errors
     LLSTM-regional-seq_metrics_ens.xlsx     one row per gauge: the seed-ensemble metrics (_ens)
-    LLSTM-regional-seq_S<seed>_final.pt     final-epoch weights: the stage-2 starting point
-    LLSTM-regional-seq_S<seed>_history.csv  per-epoch loss and median / mean training NSE over gauges
+    LLSTM-regional-seq_S<seed>_best.pt      weights of the best training epoch: scored, and the stage-2 starting point
+    LLSTM-regional-seq_S<seed>_final.pt     weights of the last epoch
+    LLSTM-regional-seq_S<seed>_history.csv  per-epoch learning rate, loss and training scores over gauges
+    LLSTM-regional-seq_S<seed>_summary.json best epoch, learning-rate changes, features
     LLSTM-regional-seq_config.json          gauges, areas, loss weights, dynamic / static scalers, static values,
                                             input names, Config
     LLSTM-regional-seq_predictions.parquet  test days: date, Gauge_ID, observed, predicted per seed and the ensemble
     plots/                              training curve, test NSE per gauge (+ PBIAS), CDF of test NSE, test NSE
                                         vs area, test NSE map, test hydrographs per gauge and an overview grid
 
-Stage 2: `_final.pt` loads into a single-gauge LLSTM with `load_state_dict(state, strict=False)` after dropping the
+Stage 2: `_best.pt` loads into a single-gauge LLSTM with `load_state_dict(state, strict=False)` after dropping the
 `to_cms` buffer ([G, 1] here). Scale its inputs with the saved regional scaler, not a refit one.
 
-    python -m model.regional --basin 04 --phase all --inputs seq  --seeds 1 2 3 4 5
-    python -m model.regional --basin 04 --phase all --inputs api --statics --seeds 1 2 3 4 5  # -> regional_api_static/
-    python -m model.regional --basin 06 --phase all --inputs seq --epochs 2 --seeds 1      # smoke test
-    python -m model.regional --basin 04 --phase all --inputs seq --start-date 1985-06-01 --train-start 1996-06-01 \
-        --train-end 2006-05-31 --test-start 1986-06-01 --test-end 1996-05-31 --run-tag swap   # -> models/regional_swap/
+    python -m model.regional --basin 04                                                    # configs/experiments.yaml
+    python -m model.regional --basin 04 --lr-strategy plateau
+    python -m model.regional --basin 04 --inputs api --statics           # -> models/Regional-LLSTM_fixed_api_static/
+    python -m model.regional --basin 06 --epochs 2 --seeds 1 --run-tag smoke
 """
 import argparse
+import copy
 import time
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -70,11 +69,13 @@ from .local import (
     SELECTED_FILE,
     LocalRunConfig,
     best_epoch,
+    check_features,
     parse_args,
     remove_stale,
     seed_everything,
     select_gauges,
     write_json,
+    write_run_record,
 )
 from .data import load_gauge_data, read_table
 from .eval_report import (
@@ -88,19 +89,20 @@ from .eval_report import (
     scores,
     write_metrics,
 )
+from .experiment_config import CONFIG_FILE, LOSS_NAMES, build_run_config, model_settings
 from .features import make_tensors
+from .metrics import nse_star, nse_star_weight
 from .model import DiscretizedLSTM
 from .outliers import treat_outliers
+from .schedule import TrainingMonitor, eval_due
 from .settings import Config
 from .target import build_target
-from .training import DEVICE, eval_due, lr_at, predict, set_lr
+from .training import DEVICE, predict, set_lr
 
 INPUT_VARIANTS = {"seq": ("LLSTM-regional-seq", "regional_seq"),     # inputs -> (file prefix, folder)
                   "api": ("LLSTM-regional-api", "regional_api")}
 MODEL_NAME = INPUT_VARIANTS["seq"][0]
-LOSS_NAMES = ("nse_star", "mae")
-NSE_STAR_EPS = 0.1                  # mm/day, Kratzert et al. (2019)
-FORCING = ["prcp(mm/day)", "tmax(C)", "tmin(C)", "pet(mm/day)"]       # every regional variant
+REGIONAL = model_settings("Regional-LLSTM")                           # configs/experiments.yaml
 API_K = [0.85, 0.95, 0.98, 0.995]   # API half-lives ~4 d, 2 weeks, 1 month, 4.5 months
 # --statics: fixed catchment properties only (no climate or discharge statistics, which span the test years)
 STATIC_COLUMNS = {"topo": ["area_km2", "elev_mean", "slope_mean", "drainage_density", "longest_flowpath_km"],
@@ -110,10 +112,10 @@ STATIC_COLUMNS = {"topo": ["area_km2", "elev_mean", "slope_mean", "drainage_dens
 @dataclass
 class RegionRunConfig(LocalRunConfig):
     models: tuple = ("LLSTM",)          # the regional model is lumped: one node per gauge watershed
-    epochs: int = 30                    # Kratzert et al. (2019); the local runner takes settings.Config.max_epochs
-    loss: str = "nse_star"              # "nse_star" | "mae"
+    static_features: dict = field(default_factory=lambda: copy.deepcopy(REGIONAL["static_features"]))
+    loss: str = REGIONAL["loss"]        # "nse_star" | "mae"
     inputs: str = "seq"                 # "seq" | "api" (see INPUT_VARIANTS and the module docstring)
-    statics: bool = False               # True: STATIC_COLUMNS as static inputs; label -static, folder _static
+    statics: bool = False               # True: STATIC_COLUMNS replace static_features; label -static, folder _static
     model_class = DiscretizedLSTM       # not a setting (no annotation); the EA-LSTM runner replaces it (model.ealstm)
 
     def __post_init__(self):
@@ -129,13 +131,17 @@ class RegionRunConfig(LocalRunConfig):
 
     @property
     def run_dir(self) -> Path:
-        return self.folder(INPUT_VARIANTS[self.inputs][1] + ("_static" if self.statics else ""))
+        name, static = INPUT_VARIANTS[self.inputs][1], "static" if self.statics else ""
+        return self.run_folder(name, "api" if self.experiment and self.inputs == "api" else "", static)
+
+    def uses_statics(self, model_name) -> bool:
+        return any(self.static_features.values()) and not self.statics       # --statics: region_statics reads its own
 
     def gauge_config(self, model_name, station_code, seed) -> Config:
         """seq: model.local's gauge Config (365-day window, d-364 .. d); api: the same plus API_K indices of rain
-        per step. Every variant reads FORCING."""
+        per step."""
         return replace(LocalRunConfig.gauge_config(self, model_name, station_code, seed), model_name=self.model_label,
-                       dynamic_feature_names=list(FORCING), api_k=list(API_K) if self.inputs == "api" else [])
+                       api_k=list(API_K) if self.inputs == "api" else [])
 
     def stem(self, seed=None) -> Path:
         return self.run_dir / (self.model_label if seed is None else f"{self.model_label}_S{seed}")
@@ -217,7 +223,7 @@ def load_region(run_cfg: RegionRunConfig, gauge_ids):
     codes = [d.station_code for d, _ in loaded]
     if run_cfg.statics:
         static, static_names = region_statics(first.basin_dir, codes)
-    else:                                                   # cfg.static_features of each gauge; none for the LLSTM
+    else:                                                   # cfg.static_features of each gauge
         static, static_names = np.concatenate([d.static for d, _ in loaded]), list(first.static_names)
         assert all(d.static_names == static_names for d, _ in loaded), \
             "the gauges have different static columns (\"all\" skips columns with gaps): list the columns by name"
@@ -265,9 +271,13 @@ def nse_star_weights(target, to_cms):
     """[G] w_g = 1 / (std_g + 0.1)^2, std_g of gauge g's training specific discharge (mm/day)."""
     weights = []
     for g, mask in enumerate(target.split_masks["train"]):
-        std = float(np.std(target.observed_cms[g, mask] / to_cms[g]))
-        weights.append(1.0 / (std + NSE_STAR_EPS) ** 2)
+        weights.append(nse_star_weight(target.observed_cms[g, mask] / to_cms[g]))
     return np.array(weights, dtype="float32")
+
+
+def nse_star_factors(target, to_cms):
+    """[G] each gauge's factor of `metrics.nse_star` for discharge in m3/s: w_g / to_cms_g^2."""
+    return nse_star_weights(target, to_cms).astype(float) / np.asarray(to_cms) ** 2
 
 
 def region_loss(name, predicted_mm, observed_mm, to_cms, weights):
@@ -322,11 +332,30 @@ def gauge_metrics(predicted, target, split) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["n_obs", "nse", "mae", "pbias"])
 
 
-def fit_region(model, inputs, target, cfg, epochs, weights, loss_name):
-    """Train for exactly `epochs` epochs on every observed training (gauge, day) pair; keep the final epoch.
-    Every `cfg.train_eval_every` epochs and after the last, it logs the training NSE over gauges (monitoring only,
-    NaN on other epochs); the test split is never run here.
+def train_scores(predicted, target, stars) -> dict:
+    """The history columns of a scored epoch: training scores over the gauges, and train_nse_star = 1 - the NSE* loss
+    (eval mode) over every training (gauge, day) pair. No other split is read."""
+    table = gauge_metrics(predicted, target, "train")
+    loss = [(1 - nse_star(target.observed_cms[g, mask], predicted[g, mask], stars[g])) * mask.sum()
+            for g, mask in enumerate(target.split_masks["train"]) if mask.any()]
+    return {"median_train_nse": float(np.nanmedian(table["nse"])), "mean_train_nse": float(np.nanmean(table["nse"])),
+            "train_nse_star": float(1 - np.sum(loss) / table["n_obs"].sum()),
+            "median_train_mae": float(np.nanmedian(table["mae"])),
+            "median_train_pbias": float(np.nanmedian(table["pbias"]))}
+
+
+NOT_SCORED = dict.fromkeys(("median_train_nse", "mean_train_nse", "train_nse_star", "median_train_mae",
+                            "median_train_pbias"), np.nan)
+MONITOR_COLUMN = {"median_nse": "median_train_nse", "nse_star": "train_nse_star"}
+
+
+def fit_region(model, inputs, target, cfg, epochs, weights, loss_name, monitor=None):
+    """Train for exactly `epochs` epochs on every observed training (gauge, day) pair. Every `cfg.train_eval_every`
+    epochs and after the last, the training days are scored (NaN on other epochs); that score (`cfg.monitor`) drives
+    the plateau learning rate and the best checkpoint, whose weights the returned model holds (`cfg.checkpoint`). The
+    test split is never run here. `monitor` (schedule.TrainingMonitor) keeps both weights and the rate changes.
     -> (model, history DataFrame)."""
+    monitor = monitor or TrainingMonitor(cfg)
     train_mask = target.split_masks["train"]
     test_mask = target.split_masks.get("test")
     assert test_mask is None or not (train_mask & test_mask).any(), "training days overlap the test split"
@@ -336,15 +365,16 @@ def fit_region(model, inputs, target, cfg, epochs, weights, loss_name):
     to_cms = model.to_cms.squeeze(-1)                                                  # [G]
     observed_mm = specific_yield_mm(inputs.target_tensor.to(DEVICE), to_cms[:, None])  # [G, T]
     weight = torch.as_tensor(weights, device=DEVICE)
+    stars = nse_star_factors(target, to_cms.cpu().numpy())
     pairs = torch.from_numpy(np.argwhere(train_mask)).to(DEVICE)                     # [P, 2] (gauge, day)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr_at(cfg.lr_schedule, 1), weight_decay=cfg.weight_decay)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=monitor.schedule.lr(1), weight_decay=cfg.weight_decay)
 
     history, start_time = [], time.time()
     print(f"{len(pairs):,} training pairs | batch {cfg.batch_size} | seq_length {cfg.seq_length} | "
           f"{int(np.ceil(len(pairs) / cfg.batch_size))} steps/epoch | {epochs} epochs | loss {loss_name} | "
-          f"lr {cfg.lr_schedule} | weight decay {cfg.weight_decay} | device {DEVICE}")
+          f"lr {cfg.lr_strategy} {cfg.lr_schedule} | weight decay {cfg.weight_decay} | device {DEVICE}")
     for epoch in range(1, epochs + 1):
-        set_lr(optimizer, lr_at(cfg.lr_schedule, epoch))
+        set_lr(optimizer, monitor.start(epoch))
         model.train()
         losses = []
         for batch in pairs[torch.randperm(len(pairs), device=DEVICE)].split(cfg.batch_size):
@@ -357,41 +387,39 @@ def fit_region(model, inputs, target, cfg, epochs, weights, loss_name):
             optimizer.step()
             losses.append(loss.item())
 
-        scored = {"median_train_nse": np.nan, "mean_train_nse": np.nan, "median_train_mae": np.nan}
+        scored = NOT_SCORED
         if eval_due(epoch, epochs, cfg.train_eval_every):
-            _, predicted = predict(model, inputs, eval_days)                            # [G, T], train days only
-            train_scores = gauge_metrics(predicted, target, "train")
-            gauge_nse, gauge_mae = train_scores["nse"].to_numpy(), train_scores["mae"].to_numpy()
-            scored = {"median_train_nse": float(np.nanmedian(gauge_nse)),
-                      "mean_train_nse": float(np.nanmean(gauge_nse)),
-                      "median_train_mae": float(np.nanmedian(gauge_mae))}
+            scored = train_scores(predict(model, inputs, eval_days)[1], target, stars)  # [G, T], train days only
         history.append({"epoch": epoch, "loss": float(np.mean(losses)), **scored,
-                        "lr": optimizer.param_groups[0]["lr"], "seconds": round(time.time() - start_time, 1)})
+                        **monitor.end(epoch, scored[MONITOR_COLUMN[cfg.monitor]], model),
+                        "seconds": round(time.time() - start_time, 1)})
         nse_text = ("(not scored)" if np.isnan(scored["median_train_nse"]) else
                     f"train NSE median {scored['median_train_nse']:6.3f}, mean {scored['mean_train_nse']:6.3f}")
         print(f"  epoch {epoch:3d} | loss {history[-1]['loss']:8.4f} | {nse_text} | "
               f"{time.time() - start_time:5.0f}s")
-    return model, pd.DataFrame(history)
+    return monitor.finish(model), pd.DataFrame(history)
 
 
 # ----------------------------------------------------------------------------------------------------------
 # run
 # ----------------------------------------------------------------------------------------------------------
 
-def region_rows(data, target, predictions, hnse, thresholds) -> tuple[dict, np.ndarray | None]:
+def region_rows(data, target, predictions, hnse, thresholds, stars=None,
+                epochs=None) -> tuple[dict, np.ndarray | None]:
     """gauge_row of every gauge -> ({Gauge_ID: row}, ensemble [G, T] or None). `predictions` maps seed position ->
-    [G, T]; `thresholds` is the per-gauge (low, high) flow pair."""
+    [G, T]; `thresholds` is the per-gauge (low, high) flow pair; `stars` the [G] nse_star_factors; `epochs` maps seed
+    position -> the epoch scored."""
     rows, ensemble = {}, []
     for g, code in enumerate(data.unit_ids):
         masks = {s: target.split_masks[s][g] for s in ("train", "test")}
         rows[code], ens = gauge_row(target.observed_cms[g], masks, {i: p[g] for i, p in predictions.items()}, hnse,
-                                    *thresholds[g])
+                                    *thresholds[g], None if stars is None else stars[g], epochs)
         ensemble.append(ens)
     return rows, (np.stack(ensemble) if predictions else None)
 
 
 def train_region(run_cfg: RegionRunConfig) -> pd.DataFrame:
-    """Load the region once; per seed train, then predict the train and test days once with the final weights.
+    """Load the region once; per seed train, then predict the train and test days once with the kept weights.
     Writes weights, the two metrics files, test predictions and plots."""
     selected_path = run_cfg.run_dir / SELECTED_FILE
     if not selected_path.exists():
@@ -400,15 +428,15 @@ def train_region(run_cfg: RegionRunConfig) -> pd.DataFrame:
     seeds_path, ens_path = run_cfg.metrics_path("LLSTM", "seeds"), run_cfg.metrics_path("LLSTM", "ens")
     for path in (seeds_path, ens_path):
         remove_stale(path)
-    write_json(run_cfg.run_dir / "training_config.json",
-               {**{f.name: getattr(run_cfg, f.name) for f in fields(run_cfg)}, "gauges": gauge_ids,
-                "torch": torch.__version__, "device": str(DEVICE)})
+    run_cfg = check_features(run_cfg, "gauge", gauge_ids)
 
     data, target, errors = load_region(run_cfg, gauge_ids)
     cfg = replace(run_cfg.gauge_config("LLSTM", data.unit_ids[0], run_cfg.seeds[0]), station_code="regional")
     inputs = make_tensors(data, target, cfg)
     to_cms = data.unit_area_km2 / 86.4
     weights = loss_weights(target, to_cms, cfg.output_activation)
+    stars = nse_star_factors(target, to_cms)
+    write_run_record(run_cfg, cfg, gauges=gauge_ids, static_inputs=data.static_names, model_name=run_cfg.model_label)
     after_warmup = np.arange(data.n_days) >= cfg.warmup_days
     days = np.flatnonzero(np.isin(data.split_of_day, ["train", "test"]) & after_warmup)
     test_days = days[data.split_of_day[days] == "test"]
@@ -430,15 +458,15 @@ def train_region(run_cfg: RegionRunConfig) -> pd.DataFrame:
         "dynamic_scaler": {"mean": inputs.dynamic_scaler.mean_.tolist(),
                            "scale": inputs.dynamic_scaler.scale_.tolist()},
         "skipped_gauges": errors,
-        "note": "final-epoch weights; no validation set; the train and test days are predicted once after "
-                "training, for metrics only. Stage 2: drop the to_cms buffer, load into a 1-node LLSTM, scale "
+        "note": f"weights scored: {cfg.checkpoint} by training {cfg.monitor}; no validation set; the train and test days "
+                "are predicted once after training, for metrics only. Stage 2: drop the to_cms buffer, load into a 1-node LLSTM, scale "
                 "inputs with dynamic_scaler.",
         "config": vars(cfg)})
 
     names = dict(zip(data.unit_ids, data.gauge_names))
     areas = dict(zip(data.unit_ids, data.unit_area_km2.round(1)))
     n_seeds = len(run_cfg.seeds)
-    predictions, hnse, histories = {}, {}, {}
+    predictions, hnse, histories, epochs = {}, {}, {}, {}
     print(f"\ntraining {run_cfg.model_label} (inputs {run_cfg.inputs}: seq_length {cfg.seq_length}, "
           f"{len(inputs.dynamic_names)} inputs per step) on {data.n_units} gauges x seeds {list(run_cfg.seeds)}, "
           f"{run_cfg.epochs} epochs, batch {cfg.batch_size}, train {run_cfg.train_period}; train and test "
@@ -449,28 +477,29 @@ def train_region(run_cfg: RegionRunConfig) -> pd.DataFrame:
         try:
             seed_everything(seed)
             model = build_region_model(inputs, data, target, replace(cfg, random_seed=seed), run_cfg.model_class)
-            model, history = fit_region(model, inputs, target, cfg, run_cfg.epochs, weights, run_cfg.loss)
+            monitor = TrainingMonitor(cfg)
+            model, history = fit_region(model, inputs, target, cfg, run_cfg.epochs, weights, run_cfg.loss, monitor)
         except Exception as error:
             print(f"FAILED seed {seed}: {error!r}")
             errors.append({"Gauge_ID": None, "seed": seed, "error": repr(error)})
             continue
-        torch.save({k: v.detach().cpu() for k, v in model.state_dict().items()}, f"{run_cfg.stem(seed)}_final.pt")
-        history.to_csv(f"{run_cfg.stem(seed)}_history.csv", index=False)
-        histories[seed] = history
+        monitor.save(run_cfg.stem(seed), history, dynamic_inputs=inputs.dynamic_names, static_inputs=data.static_names)
+        print(f"scored weights: epoch {monitor.scored_epoch} ({cfg.checkpoint}, training {cfg.monitor})")
+        histories[seed], epochs[i] = history, monitor.scored_epoch
         hnse[i] = best_epoch(history, "median_train_nse")
         _, predictions[i] = predict(model, inputs, days)                     # the only run over the test days
-        rows, _ = region_rows(data, target, {i: predictions[i]}, hnse, thresholds)
+        rows, _ = region_rows(data, target, {i: predictions[i]}, hnse, thresholds, stars, epochs)
         for split in ("train", "test"):
             print(f"seed {seed}: {split} median over gauges: " + ", ".join(
                 f"{m} {np.nanmedian([r[f'{split}_{m}_s{i}'] for r in rows.values()]):.3f}"
                 for m in ("nse", "mae", "pbias")))
-        rows, _ = region_rows(data, target, predictions, hnse, thresholds)
+        rows, _ = region_rows(data, target, predictions, hnse, thresholds, stars, epochs)
         write_metrics(seeds_path, ens_path, metrics_table(gauge_ids, names, areas, rows, n_seeds), n_seeds,
                       errors)                                                     # after every seed
 
     if not predictions:
         raise SystemExit("every seed failed; see the messages above")
-    rows, ensemble = region_rows(data, target, predictions, hnse, thresholds)
+    rows, ensemble = region_rows(data, target, predictions, hnse, thresholds, stars, epochs)
     table = metrics_table(gauge_ids, names, areas, rows, n_seeds)
     write_metrics(seeds_path, ens_path, table, n_seeds, errors)
     write_predictions(run_cfg, data, target, predictions, ensemble, test_days)
@@ -634,17 +663,15 @@ def main(argv=None):
     import matplotlib
     matplotlib.use("Agg")
     own = argparse.ArgumentParser(add_help=False)
-    own.add_argument("--loss", choices=LOSS_NAMES, default=RegionRunConfig.loss)
+    own.add_argument("--config", type=Path, default=CONFIG_FILE)
+    own.add_argument("--loss", choices=LOSS_NAMES, default=None, help="default: the config file's")
     own.add_argument("--inputs", choices=list(INPUT_VARIANTS), default=RegionRunConfig.inputs,
-                     help="seq: 365-day sequence of prcp, tmax, tmin, pet -> models/regional_seq/ | "
-                          "api: seq + 4 rain API indices per step -> models/regional_api/")
+                     help="seq: the configured dynamic inputs | api: seq + 4 rain API indices per step (folder suffix _api)")
     own.add_argument("--statics", action="store_true",
-                     help="add the static attributes STATIC_COLUMNS (folder suffix _static)")
+                     help="the static attributes STATIC_COLUMNS instead of the configured ones (folder suffix _static)")
     own_args, rest = own.parse_known_args(argv)
-    phase, base = parse_args(rest, defaults=RegionRunConfig())
-    settings = {f.name: getattr(base, f.name) for f in fields(base)}
-    settings["models"] = ("LLSTM",)
-    run_cfg = RegionRunConfig(**settings, loss=own_args.loss, inputs=own_args.inputs, statics=own_args.statics)
+    phase, base = parse_args(rest, defaults=build_run_config("Regional-LLSTM", own_args.config))
+    run_cfg = replace(base, loss=own_args.loss or base.loss, inputs=own_args.inputs, statics=own_args.statics)
     print(f"regional inputs: {run_cfg.inputs} -> {run_cfg.run_dir}")
     if phase in ("select", "all"):
         select_gauges(run_cfg)

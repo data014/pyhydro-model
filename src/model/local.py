@@ -1,45 +1,46 @@
 """Local runner: select the well-observed gauges of a basin, then train every gauge on its own, per seed.
 
-The model and training follow Kratzert et al. (2019) and their ealstm code (defaults from settings.Config): one
-LSTM layer of 256 cells over 365-day windows of daily prcp, tmax and tmin (no lags), dropout before one Linear
-head, batch 256, forget-gate bias 5, gradient clip 1, Adam (no weight decay), learning rate 1e-3 -> 5e-4 (epoch 11)
--> 1e-4 (epoch 26), and the NSE loss (MSE on discharge standardised by the training record; --loss mse | mae).
+Experiments Local-LLSTM (Baseline 1) and Local-DLSTM of configs/experiments.yaml: every setting, period and feature
+comes from there (model.experiment_config); a flag overrides it for one run. The NSE loss is the MSE on discharge
+standardised by the training record (--loss mse | mae).
 
-Two phases, each overwriting its own outputs in `outputs/<basin_id>_<name>/models/local/`:
+Two phases, each overwriting its own outputs in `outputs/<basin_id>_<name>/models/<Model>_<lr strategy>[_<run_tag>]/`:
 
     select   gauges with status "ok" and observed discharge on more than `availability_threshold` of the days
              from --start-date (default: the earlier period start) to the later of --train-end / --test-end
              (gauges/streamflow.csv)                                     -> selected_gauges.csv
     train    for each model (LLSTM: lumped, DLSTM: discretized), each selected gauge and each seed: train for
-             exactly `epochs` epochs on the train split, no validation set, keep the final epoch; then predict the
-             train and test days ONCE with the final weights, for metrics only
+             exactly `epochs` epochs on the train split, no validation set, keep the epoch with the best training
+             score (`checkpoint`); then predict the train and test days ONCE with those weights, for metrics only
                                                     -> <MODEL>_metrics_seeds.xlsx, <MODEL>_metrics_ens.xlsx, plots/
 
-There is no validation set, and the test years never drive any choice (no checkpoint, no early stop). Both metrics
+There is no validation set, and the test years never drive any choice (checkpoint or learning rate). Both metrics
 files have one row per gauge and are rewritten after every gauge (columns: `eval_report`; how to read them:
 docs/metrics_interpretation.md):
 
-    <MODEL>_metrics_seeds.xlsx   per seed (_s1 .. _sN): train / test nse, mae, pbias; test fhv / flv nse, mae;
-                                 train_hnse (best training epoch); sheet errors if a gauge or seed failed
+    <MODEL>_metrics_seeds.xlsx   per seed (_s1 .. _sN): train / test nse, nse_star, mae, pbias; test fhv / flv nse, mae;
+                                 scored_epoch, train_hnse (best training epoch); sheet errors if anything failed
     <MODEL>_metrics_ens.xlsx     the same scores (no hnse) for the seed ensemble, the mean of the seeds' predictions
 
 The test record is not outlier-treated. plots/ (150 dpi): <MODEL>_test_nse_per_gauge, <MODEL>_train_vs_test_nse,
 <MODEL>_test_nse_map, hydrographs/<MODEL>_<code>_test (one per gauge), and test_nse_cdf (every model with an
-ensemble file in this folder). Per gauge and seed only models/<code>/<MODEL>_<code>_S<seed>_config.json is
-written: no weights, no history.
+ensemble file in this folder). Per gauge and seed, gauges/<code>/<MODEL>_<code>_S<seed>_: best.pt and final.pt
+(weights of the best training epoch and of the last one), history.csv (learning rate and train scores of every epoch),
+summary.json (best epoch, learning-rate changes, features) and config.json.
 
-    python -m model.local --basin 04 --phase all --start-date 1985-06-01 --threshold 0.8 \
-        --train-start 1985-06-01 --train-end 1996-05-31 --test-start 1996-06-01 --test-end 2006-05-31 \
-        --models LLSTM --epochs 30 --batch-size 256 --seq-length 365 --seeds 1
-    python -m model.local --basin 04 --phase train --epochs 30 --seeds 1 2 3 4 5 --models DLSTM --loss mae
+    python -m model.local --basin 04                                         # both models, configs/experiments.yaml
+    python -m model.local --basin 04 --models DLSTM --lr-strategy plateau
+    python -m model.local --basin 04 --phase train --models LLSTM --seeds 1 --loss mae --run-tag mae
     python -m model.local --basin 04 --phase train --models LLSTM --api-k 0.85 0.95 0.98 0.995 --run-tag api
 
 --api-k adds antecedent precipitation indices of prcp, API(d) = P(d) + k API(d-1), one input per k (default: none).
 """
 import argparse
+import copy
 import json
 import os
 import random
+import shutil
 import time
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -48,7 +49,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from .data import load_gauge_data, read_streamflow, read_table
+from .data import load_gauge_data, read_streamflow, read_table, resolve_features
 from .eval_report import (
     flow_thresholds,
     gauge_row,
@@ -64,29 +65,31 @@ from .eval_report import (
     scores,
     write_metrics,
 )
+from .experiment_config import CONFIG_FILE, LOCAL_LOSSES, LR_STRATEGIES, build_run_config
 from .features import make_tensors
+from .metrics import nse_star_factor
 from .model import build_model
 from .outliers import treat_outliers
-from .settings import OUTPUTS_DIR, Config
+from .schedule import TrainingMonitor
+from .settings import CENTRAL, OUTPUTS_DIR, Config
 from .target import build_target
 from .training import DEVICE, fit_fixed_epochs, predict
 
 UNIT_LEVEL_OF_MODEL = {"LLSTM": "gauge", "DLSTM": "mini"}
 SELECTED_FILE = "selected_gauges.csv"
-LOCAL_LOSSES = ("nse", "mse", "mae")
 
 
 @dataclass
 class LocalRunConfig:
     basin: str = "04"                                   # CWC basin id: outputs/<basin>_<name>/
     # --- phase 1: gauge selection over `availability_period` = record_dates (start_date .. later period end) ---
-    availability_threshold: float = 0.80                # keep a gauge if observed days / days > this
+    availability_threshold: float = CENTRAL["availability_threshold"]   # keep a gauge if observed days / days > this
     # --- phase 2: training. The periods may come in any order (test before train too); the record loaded runs
     # from start_date to the later period end, and its first seq_length - 1 days only feed the inputs ---
     start_date: str = None                              # first forcing day loaded; None = the earlier period start
-    train_period: tuple = ("1985-06-01", "1996-05-31")  # inclusive
-    test_period: tuple = ("1996-06-01", "2006-05-31")   # run once after training, for metrics only
-    # --- model and training: defaults from settings.Config ---
+    train_period: tuple = CENTRAL["train_period"]       # inclusive
+    test_period: tuple = CENTRAL["test_period"]         # run once after training, for metrics only
+    # --- model and training: defaults from configs/experiments.yaml, through settings.Config ---
     epochs: int = Config.max_epochs
     batch_size: int = Config.batch_size                 # samples per optimiser step
     seq_length: int = Config.seq_length                 # input window (days)
@@ -95,16 +98,27 @@ class LocalRunConfig:
     dropout: float = Config.dropout
     loss_function: str = Config.loss_function           # "nse" | "mse" | "mae"
     weight_decay: float = Config.weight_decay           # 0 = plain Adam
-    eval_every: int = Config.train_eval_every           # training NSE every N epochs + the last; 0 = last only
+    eval_every: int = Config.train_eval_every           # training scores every N epochs + the last; 0 = last only
+    lr_strategy: str = Config.lr_strategy               # "fixed" | "plateau" (model.schedule)
+    monitor: str = Config.monitor                       # training score of the plateau and the best checkpoint
+    checkpoint: str = Config.checkpoint                 # weights scored: "best_train" | "final"
+    # --- features: columns of forcings/<id>.csv; attribute category -> columns or "all" ---
+    dynamic_feature_names: list = field(default_factory=lambda: list(CENTRAL["dynamic_features"]))
+    static_features: dict = field(default_factory=lambda: copy.deepcopy(CENTRAL["static_features"]))
+    exclude_static: tuple = ()                          # columns an "all" leaves out
     # antecedent precipitation indices API(d) = P(d) + k API(d-1) of prcp added as dynamic inputs, one per k;
     # () = none (the default: forcing only)
     api_k: tuple = ()
-    seeds: tuple = (1, 2, 3, 4, 5)                      # -> columns _s1 .. _s5, in this order
+    seeds: tuple = CENTRAL["seeds"]                     # -> columns _s1 .. _s5, in this order
     models: tuple = ("LLSTM", "DLSTM")
     outputs_dir: Path = OUTPUTS_DIR
     # any other Config field for every gauge, e.g. {"hidden_size": 64}
     config_overrides: dict = field(default_factory=dict)
     run_tag: str = ""                                   # output folder suffix: local_<tag>, regional_<tag>, ...
+    # the model of configs/experiments.yaml this run is, and the file: they name the output folder and are recorded.
+    # "" = a run config built by hand
+    experiment: str = ""
+    config_file: Path = None
 
     def __post_init__(self):
         self.basin = str(self.basin).zfill(2)
@@ -131,6 +145,11 @@ class LocalRunConfig:
         """models/<name>, or models/<name>_<run_tag> when a run tag is set."""
         return self.basin_dir / "models" / (f"{name}_{self.run_tag}" if self.run_tag else name)
 
+    def run_folder(self, name, *variant) -> Path:
+        """The run's folder: <experiment>_<lr strategy> (a model of the central file) or `name`, then `variant`."""
+        return self.folder("_".join([f"{self.experiment}_{self.lr_strategy}" if self.experiment else name,
+                                     *filter(None, variant)]))
+
     @property
     def record_dates(self) -> tuple[str, str]:
         """(first, last) day loaded: start_date (default: the earlier period start) .. the later period end."""
@@ -144,7 +163,7 @@ class LocalRunConfig:
 
     @property
     def run_dir(self) -> Path:
-        return self.folder("local")
+        return self.run_folder("local")
 
     def label(self, model_name) -> str:
         """The file prefix of a model in this run: LLSTM, DLSTM, LLSTM-regional-seq, ..."""
@@ -154,6 +173,10 @@ class LocalRunConfig:
         """kind "seeds": the per-seed metrics file; "ens": the seed-ensemble one."""
         assert kind in ("seeds", "ens"), kind
         return self.run_dir / f"{self.label(model_name)}_metrics_{kind}.xlsx"
+
+    def uses_statics(self, model_name) -> bool:
+        """Off for the local LLSTM: it has one node, so its scaled statics would all be 0."""
+        return model_name != "LLSTM" and any(self.static_features.values())
 
     def gauge_config(self, model_name, station_code, seed) -> Config:
         """The single-gauge Config of one (model, gauge, seed) run: train + test splits, no validation."""
@@ -167,9 +190,10 @@ class LocalRunConfig:
             max_epochs=self.epochs, batch_size=self.batch_size, seq_length=self.seq_length,
             hidden_size=self.hidden_size, num_layers=self.num_layers, dropout=self.dropout,
             loss_function=self.loss_function, weight_decay=self.weight_decay,
-            train_eval_every=self.eval_every, api_k=list(self.api_k), save_outputs=False)
-        if model_name == "LLSTM":
-            settings["use_static_features"] = False             # one node: scaled statics are all 0
+            train_eval_every=self.eval_every, lr_strategy=self.lr_strategy, monitor=self.monitor,
+            checkpoint=self.checkpoint, dynamic_feature_names=list(self.dynamic_feature_names),
+            use_static_features=self.uses_statics(model_name), static_features=copy.deepcopy(self.static_features),
+            api_k=list(self.api_k), save_outputs=False)
         settings.update(self.config_overrides)
         return Config(**settings)
 
@@ -237,6 +261,33 @@ def best_epoch(history, column="train_nse"):
     return int(history.loc[values.idxmax(), "epoch"]) if values.notna().any() else None
 
 
+def check_features(run_cfg, unit_level, gauge_ids):
+    """`data.resolve_features` for the run: stop on a missing feature, resolve "all". -> the run config to train."""
+    cfg = run_cfg.gauge_config(run_cfg.models[0], "", run_cfg.seeds[0])
+    statics = cfg.static_features if cfg.use_static_features else {}
+    resolved = resolve_features(run_cfg.basin_dir, unit_level, gauge_ids, cfg.dynamic_feature_names, statics,
+                                run_cfg.exclude_static)
+    if statics == run_cfg.static_features:                      # not the statics of a hand-built config_overrides
+        run_cfg = replace(run_cfg, static_features=resolved)
+    print(f"features checked: dynamic {cfg.dynamic_feature_names} | static {resolved or 'none'}")
+    return run_cfg
+
+
+def write_run_record(run_cfg, cfg, **extra):
+    """training_config.json: the run config, what the gauge Config `cfg` adds and `extra`; and a copy of the central
+    file (experiments.yaml) when the run came from it."""
+    write_json(run_cfg.run_dir / "training_config.json",
+               {**asdict(run_cfg), "availability_period": run_cfg.availability_period,
+                "dynamic_inputs": cfg.dynamic_feature_names,
+                "static_features_used": cfg.static_features if cfg.use_static_features else {},
+                "lr_schedule": cfg.lr_schedule, "plateau_patience": cfg.plateau_patience,
+                "plateau_delta": cfg.plateau_delta, "initial_forget_bias": cfg.initial_forget_bias,
+                "gradient_clip_norm": cfg.gradient_clip_norm, "output_activation": cfg.output_activation,
+                **extra, "torch": torch.__version__, "device": str(DEVICE)})
+    if run_cfg.config_file is not None:
+        shutil.copyfile(run_cfg.config_file, run_cfg.run_dir / "experiments.yaml")
+
+
 def scored_days(data, cfg):
     """Every train- and test-split day with a full input window, observed or not (hydrographs span them all)."""
     return np.flatnonzero(np.isin(data.split_of_day, ["train", "test"]) & (np.arange(data.n_days) >= cfg.warmup_days))
@@ -250,30 +301,35 @@ def remove_stale(path):
         raise SystemExit(f"cannot overwrite {path}: close it (Excel?) and rerun") from error
 
 
-def train_seed(cfg, data, target, inputs, epochs, days):
-    """One seed of one gauge: seed, build, train; then predict the train + test `days` once with the final weights.
-    Writes only the run's config json (no weights, no history).
-    Returns (HNSE, [T] prediction that is NaN off `days`)."""
+def train_seed(cfg, data, target, inputs, epochs, days, out_dir, star):
+    """One seed of one gauge: seed, build, train; then predict the train + test `days` once with the kept weights.
+    Writes the weights, history, summary and config to `out_dir`; `star` is the gauge's nse_star_factor.
+    Returns (HNSE, epoch scored, [T] prediction that is NaN off `days`)."""
     seed_everything(cfg.random_seed)
     model = build_model(inputs, data, target, cfg)
-    model, history = fit_fixed_epochs(model, inputs, target, cfg, epochs)
+    monitor = TrainingMonitor(cfg)
+    model, history = fit_fixed_epochs(model, inputs, target, cfg, epochs, monitor=monitor, star=star)
     hnse = best_epoch(history)
     predicted = predict(model, inputs, days)[0]
     split_scores = {s: scores(target.observed_cms[m], predicted[m]) for s, m in target.split_masks.items()}
     print("  " + " | ".join(f"{s}: " + ", ".join(f"{k} {v:.3f}" for k, v in sc.items())
-                            for s, sc in split_scores.items()) + f" | best train epoch {hnse}")
+                            for s, sc in split_scores.items()) + f" | scored epoch {monitor.scored_epoch}, "
+          f"best train epoch {hnse}")
 
-    cfg.save_dir.mkdir(parents=True, exist_ok=True)
-    write_json(cfg.save_dir / f"{cfg.file_stem}_config.json",
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    summary = monitor.save(Path(out_dir) / cfg.file_stem, history, dynamic_inputs=inputs.dynamic_names,
+                           static_inputs=data.static_names)
+    write_json(Path(out_dir) / f"{cfg.file_stem}_config.json",
                {"model_name": cfg.model_name, "station_code": cfg.station_code, "gauge_name": data.gauge_name,
                 "seed": cfg.random_seed, "epochs": epochs, "loss": cfg.loss_function, "lr_schedule": cfg.lr_schedule,
                 **split_scores, "train_hnse": hnse,
                 "n_obs": {s: int(m.sum()) for s, m in target.split_masks.items()}, "n_units": data.n_units,
                 "dynamic_inputs": inputs.dynamic_names, "static_inputs": data.static_names,
-                "note": "final-epoch weights (not saved); no validation set; train and test days predicted once "
-                        "after training, for metrics only",
+                "training": summary,
+                "note": "no validation set: the checkpoint and the learning rate use training scores only; train and "
+                        "test days predicted once after training, for metrics only",
                 "config": vars(cfg)})
-    return hnse, predicted
+    return hnse, monitor.scored_epoch, predicted
 
 
 # ----------------------------------------------------------------------------------------------------------
@@ -326,21 +382,19 @@ def train_basin(run_cfg: LocalRunConfig) -> dict:
     for model_name in run_cfg.models:                                       # no stale results survive a rerun
         for kind in ("seeds", "ens"):
             remove_stale(run_cfg.metrics_path(model_name, kind))
-    lstm = run_cfg.gauge_config(run_cfg.models[0], "", run_cfg.seeds[0])
-    write_json(run_cfg.run_dir / "training_config.json",
-               {**asdict(run_cfg), "availability_period": run_cfg.availability_period,
-                "dynamic_inputs": lstm.dynamic_feature_names,
-                "api_inputs": [f"{c}_api{k}" for c in lstm.api_columns for k in lstm.api_k],
-                "lr_schedule": lstm.lr_schedule,
-                "initial_forget_bias": lstm.initial_forget_bias, "gradient_clip_norm": lstm.gradient_clip_norm,
-                "gauges": gauge_ids, "torch": torch.__version__, "device": str(DEVICE)})
+    for model_name in run_cfg.models:
+        run_cfg = replace(check_features(replace(run_cfg, models=(model_name,)), UNIT_LEVEL_OF_MODEL[model_name],
+                                         gauge_ids), models=run_cfg.models)
+    lstm = run_cfg.gauge_config(run_cfg.models[-1], "", run_cfg.seeds[0])
+    write_run_record(run_cfg, lstm, api_inputs=[f"{c}_api{k}" for c in lstm.api_columns for k in lstm.api_k],
+                     gauges=gauge_ids)
     print(f"training {list(run_cfg.models)} on {len(gauge_ids)} gauges x seeds {list(run_cfg.seeds)}: "
           f"{run_cfg.num_layers} x {run_cfg.hidden_size} LSTM, dropout {run_cfg.dropout}, inputs "
           f"{lstm.dynamic_feature_names}" + (f" + API of {lstm.api_columns} with k {lstm.api_k}" if lstm.api_k else "")
           + f", {run_cfg.epochs} epochs, batch {run_cfg.batch_size}, seq_length "
-          f"{run_cfg.seq_length}, loss {run_cfg.loss_function}, lr {lstm.lr_schedule}, weight decay "
+          f"{run_cfg.seq_length}, loss {run_cfg.loss_function}, lr {lstm.lr_strategy} {lstm.lr_schedule}, weight decay "
           f"{run_cfg.weight_decay}, forget bias {lstm.initial_forget_bias}, clip {lstm.gradient_clip_norm}; "
-          f"train {run_cfg.train_period}, no validation; test {run_cfg.test_period} run once after training, "
+          f"train {run_cfg.train_period}, no validation, scored weights {lstm.checkpoint} by {lstm.monitor}; test {run_cfg.test_period} run once after training, "
           f"device {DEVICE}")
 
     n_seeds, tables = len(run_cfg.seeds), {}
@@ -361,12 +415,15 @@ def train_basin(run_cfg: LocalRunConfig) -> dict:
                 print(f"FAILED {model_name} {gauge_id}: {error!r}")
                 errors.append({"model": model_name, "Gauge_ID": gauge_id, "seed": None, "error": repr(error)})
             else:
-                days, predictions, hnse = scored_days(data, base), {}, {}
+                days, predictions, hnse, epochs = scored_days(data, base), {}, {}, {}
+                star = nse_star_factor(target.observed_cms, target.split_masks["train"],
+                                       data.catchment_area_km2 / 86.4)
                 for i, seed in enumerate(run_cfg.seeds, 1):
                     print(f"-- seed {seed} (s{i})")
                     try:
-                        hnse[i], predictions[i] = train_seed(
-                            replace(base, random_seed=seed), data, target, inputs, run_cfg.epochs, days)
+                        hnse[i], epochs[i], predictions[i] = train_seed(
+                            replace(base, random_seed=seed), data, target, inputs, run_cfg.epochs, days,
+                            run_cfg.run_dir / "gauges" / gauge_id, star)
                     except Exception as error:
                         print(f"FAILED {model_name} {gauge_id} seed {seed}: {error!r}")
                         errors.append({"model": model_name, "Gauge_ID": gauge_id, "seed": seed,
@@ -374,7 +431,7 @@ def train_basin(run_cfg: LocalRunConfig) -> dict:
                 low, high = flow_thresholds(target.observed_cms, target.split_masks["train"],
                                             base.low_flow_percentile, base.high_flow_percentile)
                 rows[gauge_id], ensemble = gauge_row(target.observed_cms, target.split_masks, predictions, hnse,
-                                                     low, high)
+                                                     low, high, star, epochs)
                 test_days = days[data.split_of_day[days] == "test"]
                 if ensemble is not None and len(test_days):
                     row = rows[gauge_id]
@@ -403,7 +460,8 @@ def train_basin(run_cfg: LocalRunConfig) -> dict:
 # ----------------------------------------------------------------------------------------------------------
 
 def parse_args(argv=None, defaults: LocalRunConfig = None) -> tuple[str, LocalRunConfig]:
-    """-> (phase, LocalRunConfig). `defaults` (e.g. a RegionRunConfig) supplies the option defaults."""
+    """-> (phase, run config). `defaults` (e.g. a RegionRunConfig) supplies the option defaults and every field without
+    a flag; the result has its class."""
     d = defaults or LocalRunConfig()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--basin", required=True, help="CWC basin id, e.g. 04 (outputs/04_<name>/)")
@@ -434,9 +492,12 @@ def parse_args(argv=None, defaults: LocalRunConfig = None) -> tuple[str, LocalRu
                         "(default from settings.Config: %(default)s)")
     p.add_argument("--weight-decay", type=float, default=d.weight_decay,
                    help="AdamW weight decay; 0 = Adam (default from settings.Config: %(default)s)")
+    p.add_argument("--lr-strategy", choices=LR_STRATEGIES, default=d.lr_strategy,
+                   help="fixed: the rates change at set epochs | plateau: when the training score stops improving "
+                        "(default: %(default)s)")
     p.add_argument("--eval-every", type=int, default=d.eval_every,
-                   help="training NSE every N epochs and after the last; 0 = last only (monitoring only, the weights "
-                        "do not change; default from settings.Config: %(default)s)")
+                   help="training scores every N epochs and after the last; 0 = last only. The best checkpoint is the "
+                        "best scored epoch; plateau needs 1 (default from settings.Config: %(default)s)")
     p.add_argument("--api-k", type=float, nargs="+", default=list(d.api_k), metavar="K",
                    help="add antecedent precipitation indices API(d) = P(d) + k API(d-1) of prcp as dynamic inputs, "
                         "one per k, e.g. --api-k 0.85 0.95 0.98 0.995 (default: none)")
@@ -446,24 +507,29 @@ def parse_args(argv=None, defaults: LocalRunConfig = None) -> tuple[str, LocalRu
     p.add_argument("--run-tag", default=d.run_tag,
                    help="output folder suffix, e.g. swap -> models/local_swap/ (default: none)")
     a = p.parse_args(argv)
-    run_cfg = LocalRunConfig(
-        basin=a.basin, availability_threshold=a.threshold, start_date=a.start_date,
+    run_cfg = replace(
+        d, basin=a.basin, availability_threshold=a.threshold, start_date=a.start_date,
         train_period=(a.train_start, a.train_end), test_period=(a.test_start, a.test_end),
         epochs=a.epochs, seeds=tuple(a.seeds), models=tuple(a.models), outputs_dir=a.outputs_dir,
         run_tag=a.run_tag, batch_size=a.batch_size, seq_length=a.seq_length, hidden_size=a.hidden_size,
         num_layers=a.num_layers, dropout=a.dropout, loss_function=a.loss, weight_decay=a.weight_decay,
-        eval_every=a.eval_every, api_k=tuple(a.api_k))
+        eval_every=a.eval_every, lr_strategy=a.lr_strategy, api_k=tuple(a.api_k))
     return a.phase, run_cfg
 
 
 def main(argv=None):
     import matplotlib
     matplotlib.use("Agg")
-    phase, run_cfg = parse_args(argv)
-    if phase in ("select", "all"):
-        select_gauges(run_cfg)
-    if phase in ("train", "all"):
-        train_basin(run_cfg)
+    own = argparse.ArgumentParser(add_help=False)
+    own.add_argument("--config", type=Path, default=CONFIG_FILE)
+    own.add_argument("--models", nargs="+", choices=list(UNIT_LEVEL_OF_MODEL), default=list(UNIT_LEVEL_OF_MODEL))
+    own_args, rest = own.parse_known_args(argv)
+    for model_name in own_args.models:                          # each has its own entry in the file and its own folder
+        phase, run_cfg = parse_args(rest, defaults=build_run_config(f"Local-{model_name}", own_args.config))
+        if phase in ("select", "all"):
+            select_gauges(run_cfg)
+        if phase in ("train", "all"):
+            train_basin(run_cfg)
 
 
 if __name__ == "__main__":

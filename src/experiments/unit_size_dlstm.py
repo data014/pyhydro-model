@@ -5,7 +5,7 @@
     python -m experiments.unit_size_dlstm --outputs-dir ../outputs --run-tag dlstm-h256b256_qa    # the 15 km2 build
 
 Everything is written inside the build: <outputs-dir>/04_krishna/models/local_<run-tag>/ (metrics xlsx, plots,
-training_config.json), and models/<code>/ (one config json per seed). Train 1985-06-01..1995-05-31, test
+training_config.json, and gauges/<code>/: weights, history and config per seed). Train 1985-06-01..1995-05-31, test
 1995-06-01..2005-05-31. A rerun with the same tag replaces the earlier results.
 """
 import argparse

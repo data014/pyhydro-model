@@ -51,7 +51,7 @@ streamflow:
   qc_max_mm_per_day: 500
 
 output:
-  dir: outputs_min300
+  dir: outputs
 
 parts:                               # basins too large for RAM at 30 m: delineated sub-basin by sub-basin (parts.py)
   shapefile: ../data_ingestion/subbasin_cwc_shp/CWCSUBBASIN.shp   # CWC sub-basins (Basin_Code, Sub_Basin)

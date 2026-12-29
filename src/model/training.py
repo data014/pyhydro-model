@@ -1,14 +1,14 @@
-"""Train on 365-day input windows (sequence-to-one) with minibatches; keep the best validation checkpoint.
+"""Train on 365-day input windows (sequence-to-one) with minibatches; keep the best checkpoint.
 
 A sample is one target day d: the forcing of days d - L + 1 .. d (L = `seq_length`; the target day's own forcing
 included) of every unit -> the gauge discharge on day d. Every sample starts from a fresh LSTM state.
 Each epoch shuffles the observed training days and takes one Adam(W) step per `batch_size` days (weight decay
 `cfg.weight_decay`, 0 = plain Adam), clipping the gradient norm at `cfg.gradient_clip_norm`. The learning rate
-follows `cfg.lr_schedule` (Kratzert et al. 2019: 1e-3, 5e-4 from epoch 11, 1e-4 from epoch 26).
+follows `cfg.lr_strategy` (model.schedule): 1e-3 -> 5e-4 -> 1e-4, at fixed epochs or when the score stops improving.
 `loss_function` trains the weights ("nse" = MSE / training variance, i.e. MSE on standardised discharge).
 `fit` (notebooks) evaluates train + validation days after each epoch and keeps the best checkpoint by
-`checkpoint_metric`, with early stopping; `fit_fixed_epochs` (the runners) has no validation set and keeps the
-final epoch. The test years are never run in training.
+`checkpoint_metric`, with early stopping; `fit_fixed_epochs` (the runners) has no validation set: it scores the
+training days and keeps the best of those epochs (`cfg.checkpoint`). The test years are never run in training.
 Runs on the GPU when torch sees one, else on the CPU.
 """
 import time
@@ -18,7 +18,8 @@ import pandas as pd
 import torch
 import torch.nn as nn
 
-from .metrics import CHECKPOINT_METRICS
+from .metrics import CHECKPOINT_METRICS, nse_star
+from .schedule import TrainingMonitor, eval_due, make_schedule
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 PREDICT_SEQUENCES = 4096            # (unit, day) sequences per eval batch; small keeps each GPU call short (Windows TDR)
@@ -55,20 +56,9 @@ def predict(model, inputs, days=None):
     return q_gauge, contribution
 
 
-def lr_at(schedule, epoch):
-    """The learning rate of 1-based `epoch`: the value of the largest schedule key <= epoch."""
-    return schedule[max(k for k in schedule if k <= epoch)]
-
-
 def set_lr(optimizer, lr):
     for group in optimizer.param_groups:
         group["lr"] = lr
-
-
-def eval_due(epoch, epochs, every):
-    """Fixed-epoch runs: score the training days on every `every`-th epoch and always after the last one
-    (`every` = 0: the last only). Eval mode draws no random numbers, so skipping it leaves the weights unchanged."""
-    return epoch == epochs or (every > 0 and epoch % every == 0)
 
 
 def mae_and_nse(predicted, target, split):
@@ -104,7 +94,8 @@ def fit(model, inputs, data, target, cfg):
     eval_days = np.flatnonzero(target.split_masks["train"] | target.split_masks["val"])
     val_days = target.split_masks["val"]
     val_observed = target.observed_cms[val_days]
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr_at(cfg.lr_schedule, 1), weight_decay=cfg.weight_decay)
+    schedule = make_schedule(cfg)                       # plateau: driven by the validation score here
+    optimizer = torch.optim.AdamW(model.parameters(), lr=schedule.lr(1), weight_decay=cfg.weight_decay)
 
     best = {"epoch": -1, "val_score": -np.inf, "val_mae": np.inf, "val_nse": -np.inf, "state": None}
     history = []
@@ -117,7 +108,7 @@ def fit(model, inputs, data, target, cfg):
     print("-" * (90 if show_score else 75))
 
     for epoch in range(cfg.max_epochs):
-        set_lr(optimizer, lr_at(cfg.lr_schedule, epoch + 1))          # history epoch is 0-based here
+        set_lr(optimizer, schedule.lr(epoch + 1))          # history epoch is 0-based here
         model.train()
         for batch in train_days[torch.randperm(len(train_days)).to(DEVICE)].split(cfg.batch_size):
             q_gauge, _ = model(windows(dynamic, batch, cfg.seq_length), static)
@@ -139,7 +130,8 @@ def fit(model, inputs, data, target, cfg):
         history.append({"epoch": epoch, "train_mae": train_mae, "train_nse": train_nse,
                         "val_mae": val_mae, "val_nse": val_nse, "val_loss": val_loss,
                         "val_score": val_score, "lr": lr})
-        new_lr = lr_at(cfg.lr_schedule, epoch + 2)      # the rate of the next epoch
+        schedule.observe(val_score)
+        new_lr = schedule.lr(epoch + 2)      # the rate of the next epoch
 
         improved = val_score > best["val_score"]
         if improved:
@@ -178,13 +170,17 @@ def accumulate_gradients(model, dynamic, static, target_cms, batch, cfg, loss_fu
         (loss * (len(days) / len(batch))).backward()
 
 
-def fit_fixed_epochs(model, inputs, target, cfg, epochs, verbose=True):
-    """Train for exactly `epochs` epochs with no validation set; returns (final-epoch model, history).
+def fit_fixed_epochs(model, inputs, target, cfg, epochs, verbose=True, monitor=None, star=np.nan):
+    """Train for exactly `epochs` epochs with no validation set; returns (model, history).
 
-    Same minibatch loop and learning-rate schedule as `fit` (Adam(W), gradient clipping, `cfg.loss_function`), but
-    no early stop and no checkpoint selection: the model returned is the one after the last epoch. Every
+    Same minibatch loop as `fit` (Adam(W), gradient clipping, `cfg.loss_function`), without early stop. Every
     `cfg.train_eval_every` epochs and after the last, the model predicts the training days only (eval mode) for the
-    train MAE / NSE of the history (NaN on other epochs); no other split is ever run. History `epoch` is 1-based."""
+    train scores of the history (NaN on other epochs); no other split is ever run. That training score (`cfg.monitor`)
+    drives the plateau learning rate and the best checkpoint, whose weights the returned model holds
+    (`cfg.checkpoint`). `monitor` (schedule.TrainingMonitor) keeps both weights and the learning-rate changes; `star`
+    is the gauge's `metrics.nse_star_factor`. History `epoch` is 1-based."""
+    monitor = monitor or TrainingMonitor(cfg)
+    assert cfg.monitor != "nse_star" or np.isfinite(star), "monitor nse_star needs the gauge's nse_star_factor"
     loss_function = build_loss(cfg, inputs)
     train_mask = target.split_masks["train"]
     train_day_index = np.flatnonzero(train_mask)
@@ -194,18 +190,16 @@ def fit_fixed_epochs(model, inputs, target, cfg, epochs, verbose=True):
     dynamic, static = inputs.dynamic_tensor.to(DEVICE), inputs.static_tensor.to(DEVICE)
     target_cms = inputs.target_tensor.to(DEVICE)
     train_days = torch.from_numpy(train_day_index).to(DEVICE)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr_at(cfg.lr_schedule, 1), weight_decay=cfg.weight_decay)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=monitor.schedule.lr(1), weight_decay=cfg.weight_decay)
 
     history, start_time = [], time.time()
     if verbose:
         print(f"{len(train_days)} training samples | batch {cfg.batch_size} | seq_length {cfg.seq_length} | "
               f"{int(np.ceil(len(train_days) / cfg.batch_size))} steps/epoch | {epochs} epochs | loss "
-              f"{cfg.loss_function} | lr {cfg.lr_schedule} | weight decay {cfg.weight_decay} | device {DEVICE}")
+              f"{cfg.loss_function} | lr {cfg.lr_strategy} {cfg.lr_schedule} | weight decay {cfg.weight_decay} | "
+              f"device {DEVICE}")
     for epoch in range(1, epochs + 1):
-        lr = lr_at(cfg.lr_schedule, epoch)
-        if verbose and epoch > 1 and lr != lr_at(cfg.lr_schedule, epoch - 1):
-            print(f"  epoch {epoch:3d} | lr -> {lr:.1e}")
-        set_lr(optimizer, lr)
+        set_lr(optimizer, monitor.start(epoch))
         model.train()
         for batch in train_days[torch.randperm(len(train_days)).to(DEVICE)].split(cfg.batch_size):
             optimizer.zero_grad()
@@ -213,15 +207,17 @@ def fit_fixed_epochs(model, inputs, target, cfg, epochs, verbose=True):
             nn.utils.clip_grad_norm_(model.parameters(), cfg.gradient_clip_norm)
             optimizer.step()
 
-        train_mae = train_nse = np.nan                                  # NaN on epochs not scored
+        train_mae = train_nse = train_star = np.nan                                  # NaN on epochs not scored
         if eval_due(epoch, epochs, cfg.train_eval_every):
             train_cms, _ = predict(model, inputs, train_day_index)      # training days only
             train_mae, train_nse = mae_and_nse(train_cms, target, "train")
+            train_star = float(nse_star(target.observed_cms[train_mask], train_cms[train_mask], star))
             if verbose:
                 print(f"  epoch {epoch:3d} | train MAE {train_mae:9.2f} | train NSE {train_nse:7.3f} | "
                       f"{time.time() - start_time:5.0f}s")
         elif verbose and epoch == 1:
             print(f"  epoch {epoch:3d} | (not scored) | {time.time() - start_time:5.0f}s")
-        history.append({"epoch": epoch, "train_mae": train_mae, "train_nse": train_nse,
-                        "lr": optimizer.param_groups[0]["lr"], "seconds": round(time.time() - start_time, 1)})
-    return model, pd.DataFrame(history)
+        score = train_nse if cfg.monitor == "median_nse" else train_star
+        history.append({"epoch": epoch, "train_mae": train_mae, "train_nse": train_nse, "train_nse_star": train_star,
+                        **monitor.end(epoch, score, model), "seconds": round(time.time() - start_time, 1)})
+    return monitor.finish(model), pd.DataFrame(history)

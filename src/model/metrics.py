@@ -12,6 +12,25 @@ def nse(observed, simulated):
     return 1 - ((simulated - observed) ** 2).sum() / ((observed - observed.mean()) ** 2).sum()
 
 
+NSE_STAR_EPS = 0.1                  # mm/day, Kratzert et al. (2019)
+
+
+def nse_star_weight(train_mm) -> float:
+    """w = 1 / (std + 0.1)^2 of a gauge, std of its training specific discharge (mm/day): Kratzert et al. (2019)."""
+    return 1.0 / (float(np.std(train_mm)) + NSE_STAR_EPS) ** 2
+
+
+def nse_star(observed, simulated, factor):
+    """1 - NSE* loss of one gauge: 1 - mean(w (q_sim - q_obs)^2), q in mm/day. Higher is better, 1 is perfect.
+    For discharge in m3/s, factor = w / to_cms^2 (`nse_star_factor`)."""
+    return 1 - factor * ((simulated - observed) ** 2).mean()
+
+
+def nse_star_factor(observed_cms, train_mask, to_cms) -> float:
+    """The factor of `nse_star` for one gauge, from its training days; to_cms = area_km2 / 86.4 (mm/day -> m3/s)."""
+    return nse_star_weight(observed_cms[train_mask] / to_cms) / to_cms ** 2
+
+
 def kge(observed, simulated):
     """Kling-Gupta efficiency (Gupta et al. 2009): 1 - sqrt((r-1)^2 + (alpha-1)^2 + (beta-1)^2)."""
     r = np.corrcoef(observed, simulated)[0, 1]

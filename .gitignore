@@ -10,10 +10,15 @@ __pycache__/
 .ruff_cache/
 logs/
 outputs_90m
+outputs_300m/
 outputs_parts
 notebooks.bak
 venv_pyhydro/
 docs/presentation/*
 docs/results/*
 docs/figures/*
-outputs*/
+docs/final_report/*
+docs/lumped_vs_discretized-lstm-statics/*
+outputs_min300
+docs/gauge_selection/*
+docs/local_vs_regional/*

@@ -78,7 +78,9 @@ def read_entry(models_dir: Path, entry: Entry) -> tuple[pd.DataFrame, pd.DataFra
     position = run_seeds.index(entry.seed) + 1
     picked = seeds[["Gauge_ID", "name", "area_km2"]].copy()
     for column in ENS_COLUMNS:
-        picked[column] = seeds[column.replace("_ens", f"_s{position}")]
+        source = column.replace("_ens", f"_s{position}")
+        if source in seeds:                                         # runs from before nse_star have no such column
+            picked[column] = seeds[source]
     return picked, picked.rename(columns=lambda c: c.replace("_ens", "_s1"))
 
 

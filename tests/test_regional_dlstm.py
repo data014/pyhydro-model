@@ -1,4 +1,4 @@
-"""Regional DLSTM: pair expansion, gauge sums, chunked gradients, settings of the local DLSTM run."""
+"""Regional DLSTM: pair expansion, gauge sums, chunked gradients, settings of the central file."""
 
 from types import SimpleNamespace
 
@@ -10,7 +10,6 @@ torch = pytest.importorskip("torch")
 from model.model import DiscretizedLSTM  # noqa: E402
 from model.regional import RegionTarget  # noqa: E402
 from model.regional_dlstm import (  # noqa: E402
-    LR_SCHEDULE,
     MODEL_LABEL,
     MiniInputs,
     MiniStack,
@@ -127,17 +126,17 @@ def test_fit_and_predict_run_end_to_end():
     assert np.isnan(predicted[:, : inputs.seq_length - 1]).all() and (predicted[:, days] >= 0).all()
 
 
-def test_defaults_match_the_local_dlstm_run():
+def test_defaults_come_from_the_central_file():
     run_cfg = RegionDLSTMRunConfig(basin="4")
     assert (run_cfg.epochs, run_cfg.batch_size, run_cfg.seq_length, run_cfg.hidden_size, run_cfg.num_layers,
-            run_cfg.dropout, run_cfg.eval_every, run_cfg.seeds) == (30, 256, 365, 256, 1, 0.3, 5, (1, 2, 3, 4, 5))
-    assert run_cfg.train_period == ("1985-06-01", "1995-05-31") and run_cfg.test_period == ("1995-06-01", "2005-05-31")
-    assert (run_cfg.gpu_reserve_gb, run_cfg.gpu_max_gb, run_cfg.ram_reserve_gb) == (2.0, 20.0, 2.0)
+            run_cfg.dropout, run_cfg.eval_every, run_cfg.seeds) == (45, 256, 365, 256, 1, 0.4, 1, (1, 2, 3, 4, 5))
+    assert run_cfg.train_period == ("1985-06-01", "2000-05-31") and run_cfg.test_period == ("2000-06-01", "2010-05-31")
+    assert (run_cfg.gpu_reserve_gb, run_cfg.gpu_max_gb, run_cfg.ram_reserve_gb) == (1.0, 15.0, 1.0)
     cfg = run_cfg.gauge_config("DLSTM", "001-X", seed=1)
     assert cfg.unit_level == "mini" and cfg.use_static_features and cfg.model_name == MODEL_LABEL
-    assert cfg.dynamic_feature_names == ["prcp(mm/day)", "tmax(C)", "tmin(C)"]
-    assert cfg.lr_schedule == LR_SCHEDULE and cfg.initial_forget_bias == 5.0 and cfg.gradient_clip_norm == 1.0
-    assert cfg.weight_decay == 0.0 and cfg.hidden_size == 256 and cfg.dropout == 0.3
+    assert cfg.dynamic_feature_names == ["prcp(mm/day)", "tmin(C)", "tmax(C)", "pet(mm/day)"]
+    assert cfg.lr_schedule == {1: 1e-3, 16: 5e-4, 31: 1e-4} and cfg.initial_forget_bias == 5.0 and cfg.gradient_clip_norm == 1.0
+    assert cfg.weight_decay == 0.0 and cfg.hidden_size == 256 and cfg.dropout == 0.4
     assert run_cfg.run_dir.name == "regional_dlstm"
     assert RegionDLSTMRunConfig(basin="4", run_tag="h256b256").run_dir.name == "regional_dlstm_h256b256"
     assert run_cfg.metrics_path("DLSTM", "ens").name == "DLSTM-regional_metrics_ens.xlsx"
@@ -153,7 +152,7 @@ def test_main_flags_reach_the_config(monkeypatch):
     monkeypatch.setattr(runner, "train_region_dlstm", lambda cfg: seen.setdefault("train", cfg))
     runner.main(["--basin", "4", "--phase", "all", "--gpu-max-gb", "12", "--ram-reserve-gb", "3", "--seeds", "1"])
     cfg = seen["train"]
-    assert cfg.gpu_max_gb == 12 and cfg.ram_reserve_gb == 3 and cfg.gpu_reserve_gb == 2 and cfg.seeds == (1,)
+    assert cfg.gpu_max_gb == 12 and cfg.ram_reserve_gb == 3 and cfg.gpu_reserve_gb == 1 and cfg.seeds == (1,)
     assert cfg.hidden_size == 256 and cfg.models == ("DLSTM",)
 
 

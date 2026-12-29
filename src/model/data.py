@@ -20,8 +20,9 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 
+from .experiment_config import STATIC_CATEGORIES
+
 ID_COLUMNS = ["mini_id", "down_mini_id", "terminal_mini_id", "gauge_station_code", "station_code", "outlet_mini_id"]
-STATIC_CATEGORIES = ("topo", "clim", "land", "soil", "geol", "anth")
 RAIN = "prcp(mm/day)"                    # always read, for the catchment-rain line of the hydrograph plot
 DATE_COLUMNS = ["year", "month", "day"]
 S_MIN = 1e-4                             # m/m slope floor for a flat or uphill reach (outlet_elev is the raw DEM)
@@ -106,6 +107,52 @@ def read_statics(folder, key, ids, outlet_id, static_features):
     gaps = [name for name, has_gap in zip(names, np.isnan(static).any(0)) if has_gap]
     assert not gaps, f"static columns with missing values: {gaps}"
     return static, names
+
+
+def resolve_features(basin_dir, unit_level, gauge_ids, dynamic_names, static_features, exclude_static=()) -> dict:
+    """Check, before any training, that every configured feature is a column of every file the run will read, and stop
+    with the missing names otherwise. -> `static_features` with each "all" replaced by its columns: numeric, no gap
+    over the units of all `gauge_ids` and not in `exclude_static`, so every gauge gets the same ones in one order."""
+    basin_dir = Path(basin_dir)
+    if unit_level == "mini":
+        gauges = read_table(basin_dir / "gauges" / "gauges.csv").set_index("station_code").loc[list(gauge_ids)]
+        ids = list(dict.fromkeys(mini for minis in gauges["upstream_mini_ids"] for mini in minis.split(";")))
+        folder, key = basin_dir, "mini_id"
+    else:
+        ids, folder, key = list(gauge_ids), basin_dir / "gauges", "station_code"
+
+    problems, no_file = [], []
+    for unit in ids:
+        path = folder / "forcings" / f"{unit}.csv"
+        if not path.exists():
+            no_file.append(unit)
+            continue
+        header = pd.read_csv(path, nrows=0).columns
+        missing = [c for c in dynamic_names if c not in header]
+        if missing:
+            problems.append(f"forcings/{unit}.csv has no {missing}; it has {list(header)}")
+            break                                                   # the files share one layout: one example is enough
+    if no_file:                                                     # a data gap of those units, not a wrong name
+        print(f"WARNING: no forcing file for {no_file}: their gauges will fail to load and be reported as errors")
+    resolved = {}
+    for category, columns in static_features.items():
+        table = read_table(folder / "attributes" / f"{category}.csv").set_index(key)
+        table = table.loc[table.index.isin(ids)]
+        if category == "topo":
+            table["relative_travel_time"] = 0.0                     # computed per gauge by read_statics
+        numeric = [c for c in table.columns if pd.api.types.is_numeric_dtype(table[c])]
+        if columns == "all":
+            resolved[category] = [c for c in numeric if table[c].notna().all() and c not in exclude_static]
+            print(f"static {category}: all -> {resolved[category]}; left out (text, gaps or excluded): "
+                  f"{[c for c in table.columns if c not in resolved[category]]}")
+            continue
+        missing = [c for c in columns if c not in numeric]
+        if missing:
+            problems.append(f"attributes/{category}.csv has no numeric column {missing}; it has {numeric}")
+        resolved[category] = list(columns)
+    if problems:
+        raise SystemExit(f"configured features missing in {folder}:\n  " + "\n  ".join(problems))
+    return resolved
 
 
 def upstream_closure(upstream_of, outlet_unit_id):

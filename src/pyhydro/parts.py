@@ -643,7 +643,7 @@ class Part:
 # ---------------------------------------------------------------------------- the run
 def _stations(B: Basin, gate: Gate) -> None:
     """Each station to the part holding it; WARN when it sits near an internal part edge."""
-    st = gauges.load_stations(B.binp, B.cfg.gauge_overrides, B.cfg.extra_stations)
+    st = gauges.load_stations(B.binp, B.cfg.gauge_overrides, B.cfg.extra_stations, B.cfg.gauge_qa)
     pts = gpd.GeoSeries(gpd.points_from_xy(st["lon"].astype(float), st["lat"].astype(float)), crs=4326).to_crs(B.crs)
     radius = B.cfg.snapping.radius_max_m
     for code, p in zip(st["station_code"], pts.values):
@@ -805,7 +805,7 @@ def merge(B: Basin, paths: BasinPaths, basin_poly, gate: Gate, save_rasters: boo
     # gauges: every station of the basin's list, those in no part are outside the basin
     gtabs = [d for d in (_read(p / "gauges" / "gauges.csv") for p in dirs) if d is not None]
     table_g = pd.concat(gtabs, ignore_index=True)
-    st = gauges.load_stations(binp, cfg.gauge_overrides, cfg.extra_stations)
+    st = gauges.load_stations(binp, cfg.gauge_overrides, cfg.extra_stations, cfg.gauge_qa)
     rest = st[~st["station_code"].isin(table_g["station_code"])]
     if len(rest):
         out = rest[[c for c in ("station_code", "name", "river", "lon", "lat", "overridden", "override_note")

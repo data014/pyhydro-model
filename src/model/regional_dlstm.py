@@ -36,8 +36,11 @@ Stage 2: `_final.pt` loads into a single-gauge DLSTM with `load_state_dict(state
     python -m model.regional_dlstm --basin 04 --phase all --epochs 2 --seeds 1 --run-tag smoke
 """
 import argparse
+import json
+import os
 import time
 from dataclasses import dataclass, fields, replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -105,6 +108,7 @@ class RegionDLSTMRunConfig(RegionRunConfig):
     gpu_reserve_gb: float = 2.0                 # keep at least this much GPU memory free
     gpu_max_gb: float = 20.0                    # use at most this much GPU memory
     ram_reserve_gb: float = 2.0                 # keep at least this much RAM free
+    resume: bool = False                        # reuse the finished seeds of an interrupted run in this folder
 
     def __post_init__(self):
         LocalRunConfig.__post_init__(self)
@@ -396,10 +400,12 @@ def predict_region_dlstm(model, inputs, days, chunk_seqs):
     return predicted
 
 
-def fit_region_dlstm(model, inputs, target, cfg, epochs, weights, gauge_to_cms, loss_name, chunk_seqs):
+def fit_region_dlstm(model, inputs, target, cfg, epochs, weights, gauge_to_cms, loss_name, chunk_seqs,
+                     checkpoint=None):
     """Train for exactly `epochs` epochs on every observed training (gauge, day) pair; keep the final epoch.
     Each batch of `cfg.batch_size` pairs runs in chunks of at most `chunk_seqs` sequences, gradients accumulated.
-    Every `cfg.train_eval_every` epochs and after the last, logs the training NSE over gauges. -> (model, history)."""
+    Every `cfg.train_eval_every` epochs and after the last, logs the training NSE over gauges. -> (model, history).
+    `checkpoint`: a Checkpoint, written after every epoch; training continues after the epoch it holds."""
     train_mask = target.split_masks["train"]
     test_mask = target.split_masks.get("test")
     assert test_mask is None or not (train_mask & test_mask).any(), "training days overlap the test split"
@@ -413,12 +419,23 @@ def fit_region_dlstm(model, inputs, target, cfg, epochs, weights, gauge_to_cms, 
     pairs = np.argwhere(train_mask)                                                      # [P, 2] (gauge, day)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr_at(cfg.lr_schedule, 1), weight_decay=cfg.weight_decay)
 
-    history, start_time = [], time.time()
+    history, start_time, first_epoch = [], time.time(), 1
+    state = checkpoint.load() if checkpoint else None
+    if state:
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        history, first_epoch = state["history"], state["epoch"] + 1
+        start_time -= history[-1]["seconds"]
+        chunk_seqs = min(chunk_seqs, state["chunk_seqs"])
+        torch.set_rng_state(state["rng"])                       # the same batches and dropout as without the stop
+        if device.type == "cuda" and state["cuda_rng"] is not None:
+            torch.cuda.set_rng_state(state["cuda_rng"], device)
+        print(f"continuing after epoch {state['epoch']}, from {checkpoint.path.name}")
     print(f"{len(pairs):,} training pairs | batch {cfg.batch_size} | ~{counts[pairs[:, 0]].mean():.0f} minis per "
           f"pair | chunks of <= {chunk_seqs} sequences | seq_length {cfg.seq_length} | "
           f"{int(np.ceil(len(pairs) / cfg.batch_size))} steps/epoch | {epochs} epochs | loss {loss_name} | "
           f"lr {cfg.lr_schedule} | weight decay {cfg.weight_decay} | device {device}")
-    for epoch in range(1, epochs + 1):
+    for epoch in range(first_epoch, epochs + 1):
         set_lr(optimizer, lr_at(cfg.lr_schedule, epoch))
         model.train()
         losses = []
@@ -466,6 +483,10 @@ def fit_region_dlstm(model, inputs, target, cfg, epochs, weights, gauge_to_cms, 
                     f"train NSE median {scored['median_train_nse']:6.3f}, mean {scored['mean_train_nse']:6.3f}")
         print(f"  epoch {epoch:3d} | loss {history[-1]['loss']:8.4f} | {nse_text} | {time.time() - start_time:5.0f}s"
               f"{gpu_use_text()}")
+        if checkpoint:
+            checkpoint.save({"epoch": epoch, "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                             "history": history, "chunk_seqs": chunk_seqs, "rng": torch.get_rng_state(),
+                             "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None})
     return model, pd.DataFrame(history)
 
 
@@ -485,9 +506,86 @@ def gpu_use_text() -> str:
 # run
 # ----------------------------------------------------------------------------------------------------------
 
+# not part of what a seed's weights depend on: memory limits, folders, which other seeds run
+NOT_TRAINING_SETTINGS = ("resume", "seeds", "gpu_reserve_gb", "gpu_max_gb", "ram_reserve_gb", "chunk_seqs", "memory",
+                         "memory_note", "outputs_dir", "torch", "device")
+
+
+def write_flushed(path, write):
+    """`write(temporary path)`, flush to disk, rename to `path`: a crash never leaves half a file under `path`."""
+    partial = f"{path}.partial"
+    write(partial)
+    with open(partial, "r+b") as f:
+        os.fsync(f.fileno())
+    os.replace(partial, path)
+
+
+class Checkpoint:
+    """The state of a seed in training after its last epoch, in <stem>_checkpoint.pt, and after the epoch before in
+    <stem>_checkpoint_previous.pt, in case a power cut damages the last one."""
+
+    def __init__(self, stem, settings):
+        self.path, self.previous = Path(f"{stem}_checkpoint.pt"), Path(f"{stem}_checkpoint_previous.pt")
+        self.settings = settings
+
+    def save(self, state):
+        if self.path.exists():
+            os.replace(self.path, self.previous)
+        write_flushed(self.path, lambda p: torch.save({**state, "settings": self.settings}, p))
+
+    def load(self):
+        """The newest readable state, or None. Stops when it was trained with other settings."""
+        for path in (self.path, self.previous):
+            if not path.exists():
+                continue
+            try:
+                state = torch.load(path, map_location="cpu", weights_only=True)
+            except Exception as error:
+                print(f"cannot read {path.name}: {error!r}")
+                continue
+            stop_if_changed(path, state["settings"], self.settings)
+            return state
+        return None
+
+    def remove(self):
+        for path in (self.path, self.previous):
+            path.unlink(missing_ok=True)
+
+
+def stop_if_changed(path, old, new):
+    changed = sorted(k for k in set(old) | set(new) if old.get(k) != new.get(k))
+    if changed:
+        raise SystemExit(f"{path} was trained with other settings ({changed}): move the folder away first")
+
+
+def save_seed(stem, model, history, settings):
+    """Weights and history of a finished seed; last the marker `_done.json` with the settings it was trained with."""
+    weights = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+    write_flushed(f"{stem}_final.pt", lambda p: torch.save(weights, p))
+    write_flushed(f"{stem}_history.csv", lambda p: history.to_csv(p, index=False))
+    write_flushed(f"{stem}_done.json", lambda p: write_json(p, settings))
+
+
+def load_seed(stem, settings):
+    """(weights, history) of a seed that save_seed finished; None if there is none or its files are damaged (the seed
+    is trained again). Stops when it was trained with other settings."""
+    try:
+        done = json.loads(Path(f"{stem}_done.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    stop_if_changed(f"{stem}_final.pt", done, settings)
+    try:
+        return (torch.load(f"{stem}_final.pt", map_location="cpu", weights_only=True),
+                pd.read_csv(f"{stem}_history.csv"))
+    except Exception as error:
+        print(f"cannot read the saved seed {stem}: {error!r}; training it again")
+        return None
+
+
 def train_region_dlstm(run_cfg: RegionDLSTMRunConfig) -> pd.DataFrame:
     """Load the region once; per seed train, then predict the train and test days once with the final weights.
-    Writes weights, the two metrics files, test predictions and plots."""
+    Writes weights, the two metrics files, test predictions and plots. With `run_cfg.resume` a seed finished by an
+    earlier, interrupted start is loaded instead of trained, and an unfinished one continues after its last epoch."""
     selected_path = run_cfg.run_dir / SELECTED_FILE
     if not selected_path.exists():
         raise SystemExit(f"{selected_path} not found: run --phase select first")
@@ -513,7 +611,7 @@ def train_region_dlstm(run_cfg: RegionDLSTMRunConfig) -> pd.DataFrame:
     if DEVICE.type == "cuda":
         torch.cuda.empty_cache()
 
-    write_json(run_cfg.run_dir / "training_config.json", {
+    settings = {
         **{f.name: getattr(run_cfg, f.name) for f in fields(run_cfg)},
         "availability_period": run_cfg.availability_period, "dynamic_inputs": inputs.dynamic_names,
         "static_inputs": stack.static_names, "lr_schedule": cfg.lr_schedule,
@@ -521,7 +619,11 @@ def train_region_dlstm(run_cfg: RegionDLSTMRunConfig) -> pd.DataFrame:
         "gauges": data.unit_ids, "n_rows": stack.n_rows, "chunk_seqs": chunk_seqs, "memory": budget,
         "memory_note": "each batch of (gauge, day) pairs is split into chunks of whole pairs of at most chunk_seqs "
                        "mini sequences, gradients accumulated over the chunks (same gradient as the whole batch)",
-        "torch": torch.__version__, "device": str(DEVICE)})
+        "torch": torch.__version__, "device": str(DEVICE)}
+    write_json(run_cfg.run_dir / "training_config.json", settings)
+    seed_settings = json.loads(json.dumps({k: v for k, v in settings.items() if k not in NOT_TRAINING_SETTINGS},
+                                          default=str))
+    saved = {seed: load_seed(run_cfg.stem(seed), seed_settings) for seed in run_cfg.seeds} if run_cfg.resume else {}
     after_warmup = np.arange(data.n_days) >= cfg.warmup_days
     days = np.flatnonzero(np.isin(data.split_of_day, ["train", "test"]) & after_warmup)
     test_days = days[data.split_of_day[days] == "test"]
@@ -564,14 +666,22 @@ def train_region_dlstm(run_cfg: RegionDLSTMRunConfig) -> pd.DataFrame:
             seed_everything(seed)
             model = build_region_dlstm(inputs, stack, data, target, replace(cfg, random_seed=seed),
                                        run_cfg.model_class)
-            model, history = fit_region_dlstm(model, inputs, target, cfg, run_cfg.epochs, weights, gauge_to_cms,
-                                              run_cfg.loss, chunk_seqs)
+            if saved.get(seed):
+                model.load_state_dict(saved[seed][0])
+                model, history = model.to(DEVICE), saved[seed][1]
+                print(f"seed {seed} was already trained: weights loaded")
+            else:
+                remove_stale(f"{run_cfg.stem(seed)}_done.json")          # its files are about to be replaced
+                checkpoint = Checkpoint(run_cfg.stem(seed), seed_settings) if run_cfg.resume else None
+                model, history = fit_region_dlstm(model, inputs, target, cfg, run_cfg.epochs, weights, gauge_to_cms,
+                                                  run_cfg.loss, chunk_seqs, checkpoint)
+                save_seed(run_cfg.stem(seed), model, history, seed_settings)
+                if checkpoint:
+                    checkpoint.remove()
         except Exception as error:
             print(f"FAILED seed {seed}: {error!r}")
             errors.append({"Gauge_ID": None, "seed": seed, "error": repr(error)})
             continue
-        torch.save({k: v.detach().cpu() for k, v in model.state_dict().items()}, f"{run_cfg.stem(seed)}_final.pt")
-        history.to_csv(f"{run_cfg.stem(seed)}_history.csv", index=False)
         histories[seed] = history
         hnse[i] = best_epoch(history, "median_train_nse")
         predictions[i] = predict_region_dlstm(model, inputs, days, chunk_seqs)    # the only run over the test days
@@ -610,18 +720,13 @@ def main(argv=None):
     defaults = RegionDLSTMRunConfig()
     own = argparse.ArgumentParser(add_help=False)
     own.add_argument("--loss", choices=LOSS_NAMES, default=defaults.loss)
-    own.add_argument("--gpu-reserve-gb", type=float, default=defaults.gpu_reserve_gb,
-                     help="GPU memory that stays free (default %(default)s)")
     own.add_argument("--gpu-max-gb", type=float, default=defaults.gpu_max_gb,
                      help="most GPU memory this run uses (default %(default)s)")
-    own.add_argument("--ram-reserve-gb", type=float, default=defaults.ram_reserve_gb,
-                     help="RAM that stays free (default %(default)s)")
     own_args, rest = own.parse_known_args(argv)
-    phase, base = parse_args(rest, defaults=defaults)
+    phase, base = parse_args(rest, defaults=defaults)                # also --gpu-reserve-gb, --ram-reserve-gb
     settings = {f.name: getattr(base, f.name) for f in fields(base)}
     settings["models"] = ("DLSTM",)
-    run_cfg = RegionDLSTMRunConfig(**settings, loss=own_args.loss, gpu_reserve_gb=own_args.gpu_reserve_gb,
-                                   gpu_max_gb=own_args.gpu_max_gb, ram_reserve_gb=own_args.ram_reserve_gb)
+    run_cfg = RegionDLSTMRunConfig(**settings, loss=own_args.loss, gpu_max_gb=own_args.gpu_max_gb)
     print(f"{run_cfg.model_label} -> {run_cfg.run_dir} | device {DEVICE}")
     if phase in ("select", "all"):
         select_gauges(run_cfg)

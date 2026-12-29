@@ -4,16 +4,16 @@ Same data, splits, batches ((gauge, day) pairs, each the sum of its gauge's mini
 evaluation as the regional DLSTM (model.regional_dlstm, which trains it). The settings and inputs come from a YAML
 (model.ealstm): the block discretized.<variant> lists the dynamic and static inputs, discretized.memory the limits.
 
-    --variant ealstm   EA-LSTM: statics -> input gate only           (default)
-    --variant concat   LSTM, statics appended to the inputs of every day (the regional DLSTM)
-    --variant none     LSTM without statics
+    --variant ealstm              EA-LSTM: statics -> input gate only           (default)
+    --variant lstm_with_statics   LSTM with statics: statics appended to the inputs of every day (the regional DLSTM)
+    --variant none                LSTM without statics
 
 Outputs as model.regional_dlstm, in outputs/<basin_id>_<name>/models/regional_<variant>_discretized[_<run_tag>]/ with
-the prefix EALSTM- | LSTM-static- | LSTM-regional-discretized: _metrics_seeds.xlsx, _metrics_ens.xlsx,
+the prefix EALSTM- | LSTM-with-statics- | LSTM-regional-discretized: _metrics_seeds.xlsx, _metrics_ens.xlsx,
 _S<seed>_final.pt, _S<seed>_history.csv, _config.json, _rows.csv, _predictions.parquet, plots/.
 
     python -m model.ea-lstm-discretized --basin 04 --phase all               # configs/ealstm_kratzert.yaml, EA-LSTM
-    python -m model.ea-lstm-discretized --basin 04 --phase all --variant concat
+    python -m model.ea-lstm-discretized --basin 04 --phase all --variant lstm_with_statics
     python -m model.ea-lstm-discretized --basin 04 --phase all --epochs 1 --seeds 1 --run-tag timing
 """
 from dataclasses import dataclass, replace

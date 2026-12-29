@@ -27,6 +27,12 @@ data_split: configs/data_split.json  # gauge clim/hydro attributes use the gauge
 gauge_overrides: configs/gauge_overrides.csv   # hand-checked coordinates: station_code, lon, lat, note
 runoff_ratio_max: 1.5                # a gauge above this observed runoff ratio is flagged `suspect`
 
+gauge_qa:                            # pipeline: data_ingestion -> gauge_qa -> pyhydro
+  required: true                     # each basin needs <ingestion>/data/basins/<slug>/gauge_qa/decisions.csv
+                                     # (keep / move / drop per gauge), newer than its stations.csv:
+                                     #   cd ../data_ingestion && python -m gauge_qa --basins <id>
+                                     # applied before gauge_overrides (which still wins for a station it lists)
+
 conditioning:
   fill_max_depth: -1                 # -1 = unlimited
 

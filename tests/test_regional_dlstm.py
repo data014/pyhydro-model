@@ -229,3 +229,108 @@ def test_fit_retries_a_batch_in_smaller_chunks_when_out_of_gpu_memory(monkeypatc
     monkeypatch.setattr(rd, "pair_discharge", lambda *a: (_ for _ in ()).throw(torch.cuda.OutOfMemoryError("x")))
     with pytest.raises(torch.cuda.OutOfMemoryError):                        # nothing smaller to try
         fit_region_dlstm(model, inputs, target, cfg, 1, weights, gauge_areas / 86.4, "nse_star", 3)
+
+
+def _tiny_run(monkeypatch, folder, **changes):
+    """train_region_dlstm on 3 synthetic gauges -> (metrics table, seeds that were trained)."""
+    from dataclasses import dataclass
+
+    import pandas as pd
+
+    import model.regional_dlstm as rd
+    from model.regional import RegionData
+
+    @dataclass
+    class TinyConfig(RegionDLSTMRunConfig):
+        @property
+        def run_dir(self):
+            return folder
+
+    rng, n_days, areas = np.random.default_rng(0), 60, np.array([175.0, 400.0, 100.0])
+    ids, row_area = ["a", "b", "c"], np.array([100.0, 50.0, 25.0, 400.0, 30.0, 70.0])
+    observed, split = rng.random((3, n_days)) * 10 + 1, np.array(["train"] * 40 + ["test"] * 20)
+    past = np.arange(n_days) >= 4
+    target = RegionTarget(observed_cms=observed, has_observation=np.ones_like(observed, bool), split_masks={
+        name: np.tile((split == name) & past, (3, 1)) for name in ("train", "test")})
+    data = RegionData(basin_dir=folder, unit_ids=ids, gauge_names=ids,
+                      dates=pd.date_range("2000-01-01", periods=n_days),
+                      split_of_day=split, dynamic_raw=None, static=None, static_names=[], unit_area_km2=areas,
+                      catchment_area_km2=675.0, record_cms=observed, catchment_rain_mm=np.zeros_like(observed))
+    stack = MiniStack(mini_ids=list("abcdef"), row_gauge=np.repeat([0, 1, 2], COUNTS), row_area_km2=row_area,
+                      dynamic_raw=rng.random((6, n_days, 3)).astype("float32"),
+                      static=rng.random((6, 1)).astype("float32"), static_names=["s"], offsets=np.array([0, 3, 4]),
+                      counts=np.array(COUNTS))
+    folder.mkdir(exist_ok=True)
+    pd.DataFrame({"station_code": ids}).to_csv(folder / rd.SELECTED_FILE, index=False)
+    trained, fit = [], fit_region_dlstm
+
+    def counted_fit(*args):
+        trained.append(1)
+        return fit(*args)
+
+    monkeypatch.setattr(rd, "load_mini_region", lambda *a: (data, target, stack, []))
+    monkeypatch.setattr(rd, "write_plots", lambda *a: None)
+    monkeypatch.setattr(rd, "fit_region_dlstm", counted_fit)
+    settings = dict(basin="4", epochs=2, seeds=(1, 2), batch_size=16, seq_length=5, hidden_size=8, eval_every=1,
+                    ram_reserve_gb=0.0) | changes
+    return rd.train_region_dlstm(TinyConfig(**settings)), len(trained)
+
+
+def test_resume_keeps_finished_seeds_and_changes_no_score(monkeypatch, tmp_path):
+    import pandas as pd
+    whole, n = _tiny_run(monkeypatch, tmp_path / "whole")
+    assert n == 2
+    first, n = _tiny_run(monkeypatch, tmp_path / "cut", seeds=(1,), resume=True)       # stopped after seed 1
+    assert n == 1
+    resumed, n = _tiny_run(monkeypatch, tmp_path / "cut", resume=True)
+    assert n == 1, "seed 1 must be loaded, seed 2 trained"
+    pd.testing.assert_frame_equal(resumed, whole, check_exact=False, rtol=1e-6)
+    again, n = _tiny_run(monkeypatch, tmp_path / "cut", resume=True, gpu_max_gb=9.0)   # memory limits may change
+    assert n == 0
+    _, n = _tiny_run(monkeypatch, tmp_path / "cut")                                    # default: everything again
+    assert n == 2
+
+
+@pytest.mark.parametrize("damage_last", [False, True])
+def test_a_cut_during_a_seed_continues_after_the_last_saved_epoch(monkeypatch, tmp_path, capsys, damage_last):
+    """Stopped in epoch 4 of 5 of seed 2 -> the same scores and weights as an uninterrupted run."""
+    import pandas as pd
+
+    import model.regional_dlstm as rd
+    whole, _ = _tiny_run(monkeypatch, tmp_path / "whole", epochs=5)
+    folder, step, calls = tmp_path / "cut", rd.set_lr, []
+
+    def cut(optimizer, lr):
+        calls.append(1)
+        if len(calls) == 5 + 4:
+            raise KeyboardInterrupt                                    # not an Exception: ends the run at once
+        step(optimizer, lr)
+
+    monkeypatch.setattr(rd, "set_lr", cut)
+    with pytest.raises(KeyboardInterrupt):
+        _tiny_run(monkeypatch, folder, epochs=5, resume=True)
+    monkeypatch.setattr(rd, "set_lr", step)
+    last = next(folder.glob("*_S2_checkpoint.pt"))
+    if damage_last:
+        last.write_bytes(bytes(last.stat().st_size))                   # the epoch before is used
+    with pytest.raises(SystemExit, match="other settings.*epochs"):
+        _tiny_run(monkeypatch, folder, epochs=6, seeds=(2,), resume=True)
+    capsys.readouterr()
+    resumed, n = _tiny_run(monkeypatch, folder, epochs=5, resume=True)
+    assert n == 1 and f"continuing after epoch {2 if damage_last else 3}" in capsys.readouterr().out
+    pd.testing.assert_frame_equal(resumed, whole, check_exact=False, rtol=1e-6)
+    a, b = (torch.load(next((tmp_path / f).glob("*_S2_final.pt")), weights_only=True) for f in ("whole", "cut"))
+    assert all(torch.equal(a[k], b[k]) for k in a)
+    assert len(pd.read_csv(next(folder.glob("*_S2_history.csv")))) == 5
+    assert not list(folder.glob("*checkpoint*"))
+
+
+def test_resume_refuses_other_settings_and_retrains_damaged_files(monkeypatch, tmp_path):
+    whole, _ = _tiny_run(monkeypatch, tmp_path, resume=True)
+    with pytest.raises(SystemExit, match="other settings.*epochs"):
+        _tiny_run(monkeypatch, tmp_path, resume=True, epochs=3)
+    weights = next(tmp_path.glob("*_S2_final.pt"))
+    weights.write_bytes(bytes(weights.stat().st_size))                 # zeros, as after the crash of 24 December
+    resumed, n = _tiny_run(monkeypatch, tmp_path, resume=True)
+    assert n == 1
+    assert np.allclose(resumed["test_nse_ens"], whole["test_nse_ens"])

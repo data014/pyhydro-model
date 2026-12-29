@@ -1,0 +1,51 @@
+# LSTM with statics, pure PyTorch default init (no forget bias) and exp output; otherwise as lstm_with_statics.yaml.
+# A normal LSTM, the statics repeated every day next to the dynamic inputs. Model and YAML schema: src/model/ealstm.py.
+#
+#   python -m model.ea-lstm-discretized --config configs/lstm_with_statics_pytorch_exp_nofb.yaml --basin 04 --variant lstm_with_statics
+#   -> outputs/04_krishna/models/regional_lstm_with_statics_discretized_pytorch_exp_nofb/
+#   python -m model.ea-lstm-lumped --config configs/lstm_with_statics_pytorch_exp_nofb.yaml --basin 04 --variant lstm_with_statics
+#   -> outputs/04_krishna/models/regional_lstm_with_statics_lumped_pytorch_exp_nofb/   (one node per gauge watershed)
+#
+# Same periods, epochs, seeds, loss and learning rates as configs/ealstm_kratzert.yaml (forget bias: none).
+# Different: PyTorch init, no forget bias, exp output, dropout 0.3 (not 0.4), no pet, and the statics below.
+model:
+  init: pytorch                    # PyTorch default weights (uniform +-1/sqrt(hidden)); forget bias not overridden
+  output: exp                      # q = exp(z): always > 0
+
+run:
+  start_date: "1985-06-01"
+  train_period: ["1985-06-01", "1995-05-31"]
+  test_period: ["1995-06-01", "2005-05-31"]
+  availability_threshold: 0.8
+  epochs: 30
+  batch_size: 256                  # (gauge, day) pairs per step
+  seq_length: 365
+  hidden_size: 256
+  num_layers: 1
+  dropout: 0.3
+  weight_decay: 0.0                # Adam
+  eval_every: 1
+  seeds: [1, 2, 3, 4, 5]
+  loss: nse_star                   # eps 0.1
+  run_tag: pytorch_exp_nofb        # -> regional_lstm_with_statics_<approach>_pytorch_exp_nofb
+
+config:
+  lr_schedule: {1: 1.0e-3, 11: 5.0e-4, 21: 1.0e-4}
+  initial_forget_bias: 0.0         # 0 = no override: PyTorch default bias, f starts near 0.5
+  gradient_clip_norm: 1.0
+  outlier_action: none
+
+lumped:                            # relative_travel_time left out: it is 0 for a whole watershed
+  lstm_with_statics:
+    dynamic: ["prcp(mm/day)", "tmin(C)", "tmax(C)"]
+    static:
+      topo: [area_km2, elev_mean, slope_mean, longest_flowpath_km, drainage_density]
+      land: [curve_number]
+
+discretized:
+  memory: {gpu_reserve_gb: 1.0, gpu_max_gb: 15.0, ram_reserve_gb: 1.0}   # stay under the GPU server's 16 GB PyTorch cap
+  lstm_with_statics:
+    dynamic: ["prcp(mm/day)", "tmin(C)", "tmax(C)"]
+    static:
+      topo: [area_km2, elev_mean, slope_mean, longest_flowpath_km, drainage_density, relative_travel_time]
+      land: [curve_number]

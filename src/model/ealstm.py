@@ -16,9 +16,9 @@ Runners (one YAML each run, --config; --variant picks the model):
     python -m model.ea-lstm-lumped       one node per gauge watershed, trained by model.regional
     python -m model.ea-lstm-discretized  one node per mini-catchment, trained by model.regional_dlstm
 
-    --variant ealstm   EA-LSTM: statics -> input gate only
-    --variant concat   LSTM, statics appended to the inputs of every day (DiscretizedLSTM)
-    --variant none     LSTM without statics
+    --variant ealstm              EA-LSTM: statics -> input gate only
+    --variant lstm_with_statics   LSTM with statics: statics appended to the inputs of every day (DiscretizedLSTM)
+    --variant none                LSTM without statics
 
 YAML (default configs/ealstm_kratzert.yaml, Kratzert et al. 2019 settings; --config for another):
     model:        init (pytorch | kratzert), output (exp | linear); default pytorch, exp when left out
@@ -45,7 +45,7 @@ from .regional import LOSS_NAMES
 from .settings import ROOT, Config
 
 CONFIG_FILE = ROOT / "configs" / "ealstm_kratzert.yaml"
-VARIANTS = {"ealstm": "EALSTM", "concat": "LSTM-static", "none": "LSTM"}      # variant -> file prefix
+VARIANTS = {"ealstm": "EALSTM", "lstm_with_statics": "LSTM-with-statics", "none": "LSTM"}   # variant -> file prefix
 INITS = ("pytorch", "kratzert")
 OUTPUTS = ("exp", "linear")
 MEMORY_FLAGS = ("gpu_reserve_gb", "gpu_max_gb", "ram_reserve_gb")       # discretized only
@@ -122,7 +122,7 @@ def kratzert_init(model):
 @dataclass
 class EAOptions:
     """Mixed into the two runners' run configs, before the regional config, so its properties win."""
-    variant: str = "ealstm"                                  # ealstm | concat | none
+    variant: str = "ealstm"                                  # ealstm | lstm_with_statics | none
     init: str = "pytorch"                                    # pytorch | kratzert
     static_features: dict = field(default_factory=dict)      # category -> columns, or "all"; {} for none
     dynamic_feature_names: list = field(default_factory=lambda: ["prcp(mm/day)", "tmax(C)", "tmin(C)"])

@@ -110,6 +110,14 @@ class ExtraStationsConfig(_Section):
     basins: list[str] = Field(default_factory=list)
 
 
+class GaugeQAConfig(_Section):
+    """Decisions of the gauge QA stage that runs between data_ingestion and pyhydro
+    (`python -m gauge_qa` in data_ingestion): <ingestion>/data/basins/<slug>/gauge_qa/decisions.csv,
+    one row per gauge with action keep | move (to lon, lat) | drop. Applied before gauge_overrides."""
+
+    required: bool = True  # stop if a basin has no decisions.csv, or it is older than its stations.csv
+
+
 class PartsConfig(_Section):
     """Basins too large for memory at the grid resolution are delineated part by part (parts.py):
     one CWC sub-basin at a time, upstream first, the flow of every upstream part passed on as inflow."""
@@ -130,6 +138,7 @@ class RunConfig(_Section):
     land: LandConfig = Field(default_factory=LandConfig)
     period: PeriodConfig = Field(default_factory=PeriodConfig)
     river_network: Path | None = None  # optional line layer that anchors the gauge snap
+    gauge_qa: GaugeQAConfig = Field(default_factory=GaugeQAConfig)  # keep / move / drop per gauge
     gauge_overrides: Path | None = Path("configs/gauge_overrides.csv")  # station_code, lon, lat, note (optional file)
     runoff_ratio_max: float = 1.5  # a gauge above this observed runoff ratio is flagged `suspect`
     data_split: Path | None = None  # {station_code: {train, val, test}}; clim/hydro use training years

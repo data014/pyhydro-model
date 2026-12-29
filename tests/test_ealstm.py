@@ -149,7 +149,7 @@ DYN = {"dynamic": ["prcp(mm/day)"]}
     ({"lumped": {"ealstm": {"static": {"topo": ["x"]}}}}, "ealstm"),
     ({"lumped": {"none": {**DYN, "static": {"topo": ["elev_mean"]}}}}, "none"),
     ({"lumped": {"memory": {"gpu_max_gb": 4}, "ealstm": {**DYN, "static": {"topo": ["x"]}}}}, "ealstm"),
-    ({"lumped": {"ealstm": {**DYN, "static": {"topo": ["elev_mean"]}}}}, "concat")])     # no lumped.concat block
+    ({"lumped": {"ealstm": {**DYN, "static": {"topo": ["elev_mean"]}}}}, "lstm_with_statics")])   # no such block
 def test_bad_yaml_stops_the_run(tmp_path, change, variant):
     content = {**yaml.safe_load(CONFIG_FILE.read_text(encoding="utf-8")), **change}
     path = tmp_path / "bad.yaml"
@@ -159,7 +159,7 @@ def test_bad_yaml_stops_the_run(tmp_path, change, variant):
 
 
 def test_kratzert_yaml_six_runs():
-    expected = {"ealstm": (EALSTM, 11), "concat": (DiscretizedLSTM, 11), "none": (DiscretizedLSTM, 0)}
+    expected = {"ealstm": (EALSTM, 11), "lstm_with_statics": (DiscretizedLSTM, 11), "none": (DiscretizedLSTM, 0)}
     for runner, approach, unit in ((Lumped, "lumped", "LLSTM"), (Discretized, "discretized", "DLSTM")):
         for variant, (model_type, n_static) in expected.items():
             _, run_cfg = run_config(runner, ["--basin", "4", "--config", str(KRATZERT), "--variant", variant])
@@ -168,14 +168,14 @@ def test_kratzert_yaml_six_runs():
             assert sum(len(c) for c in cfg.static_features.values()) == n_static
             assert cfg.use_static_features == (variant != "none") and cfg.dynamic_feature_names == IMD
             assert (cfg.seq_length, cfg.dropout, cfg.hidden_size, cfg.batch_size, cfg.max_epochs) == \
-                (270, .4, 256, 256, 30)
+                (365, .4, 256, 256, 30)
             assert cfg.lr_schedule == {1: 1e-3, 11: 5e-4, 21: 1e-4} and cfg.initial_forget_bias == 5
             assert cfg.output_activation == "linear" and cfg.outlier_action == "none" and run_cfg.init == "kratzert"
             assert run_cfg.seeds == tuple(range(1, 6)) and run_cfg.loss == "nse_star"
             assert run_cfg.run_dir.name == f"regional_{variant}_{approach}_kratzert_noclim"
             assert cfg.model_name == run_cfg.model_label
-            assert cfg.model_name == {"ealstm": "EALSTM", "concat": "LSTM-static", "none": "LSTM"}[variant] \
-                + f"-regional-{approach}"
+            prefix = {"ealstm": "EALSTM", "lstm_with_statics": "LSTM-with-statics", "none": "LSTM"}[variant]
+            assert cfg.model_name == f"{prefix}-regional-{approach}"
             torch.manual_seed(0)
             model = run_cfg.model_class(n_dynamic=4, n_static=n_static, hidden_size=H, head_sizes=[], dropout=0.0,
                                         gauge_aggregation="area_weighted", unit_area_km2=np.array([1.0]),
@@ -184,6 +184,27 @@ def test_kratzert_yaml_six_runs():
             assert type(model) is model_type and (model.encoder.bias_ih_l0 == 0).all()
     with pytest.raises(AssertionError):                                       # travel time is 0 for a whole watershed
         Lumped(basin="4", static_features={"topo": ["relative_travel_time"]})
+
+
+def test_lstm_with_statics_yaml():
+    path = CONFIG_FILE.parent / "lstm_with_statics.yaml"
+    _, run_cfg = run_config(Discretized, ["--basin", "4", "--config", str(path), "--variant", "lstm_with_statics"])
+    cfg = run_cfg.gauge_config("DLSTM", "001-X", 1)
+    assert (cfg.seq_length, cfg.dropout, cfg.hidden_size, cfg.batch_size, cfg.max_epochs) == (365, .3, 256, 256, 30)
+    assert cfg.dynamic_feature_names == ["prcp(mm/day)", "tmin(C)", "tmax(C)"] and cfg.use_static_features
+    assert cfg.static_features == {
+        "topo": ["area_km2", "elev_mean", "slope_mean", "longest_flowpath_km", "drainage_density",
+                 "relative_travel_time"],
+        "land": ["curve_number"]}
+    assert run_cfg.seeds == tuple(range(1, 6)) and run_cfg.loss == "nse_star" and run_cfg.init == "kratzert"
+    assert run_cfg.run_dir.name == "regional_lstm_with_statics_discretized"
+    assert cfg.model_name == "LSTM-with-statics-regional-discretized"
+    _, lumped = run_config(Lumped, ["--basin", "4", "--config", str(path), "--variant", "lstm_with_statics"])
+    cfg = lumped.gauge_config("LLSTM", "001-X", 1)
+    assert (cfg.seq_length, cfg.dropout, cfg.hidden_size, cfg.batch_size) == (365, .3, 256, 256)
+    assert cfg.static_features == {"topo": ["area_km2", "elev_mean", "slope_mean", "longest_flowpath_km",
+                                            "drainage_density"], "land": ["curve_number"]}
+    assert lumped.run_dir.name == "regional_lstm_with_statics_lumped"
 
 
 def test_kratzert_init_lstm_and_ealstm():
@@ -261,7 +282,7 @@ def test_lumped_fits_and_predicts(tmp_path, plain, variant):
     assert np.isfinite(predicted[:, 4:]).all() and (predicted[:, 4:] >= 0).all()
 
 
-@pytest.mark.parametrize("plain, variant", [(True, "ealstm"), (False, "concat")])
+@pytest.mark.parametrize("plain, variant", [(True, "ealstm"), (False, "lstm_with_statics")])
 def test_discretized_fits_and_predicts(tmp_path, plain, variant):
     rng = np.random.default_rng(1)
     config = _plain_yaml(tmp_path) if plain else KRATZERT

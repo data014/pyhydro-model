@@ -17,3 +17,7 @@ docs/presentation/*
 docs/results/*
 docs/figures/*
 outputs*/
+peninsular_selected_gauges/
+docs/gauge_selection/
+docs/local_vs_regional/
+docs/lumped_vs_discretized/

@@ -43,10 +43,55 @@ def extra_stations(binp, extra) -> pd.DataFrame | None:
                          "lon": lon.astype(float), "lat": lat.astype(float)}).reset_index(drop=True)
 
 
-def load_stations(binp, overrides_path=None, extra=None) -> pd.DataFrame:
+QA_DECISIONS = Path("gauge_qa") / "decisions.csv"  # inside the basin folder of data_ingestion
+
+
+def apply_qa_decisions(st: pd.DataFrame, binp, qa) -> pd.DataFrame:
+    """Apply the gauge QA's decisions (data_ingestion `python -m gauge_qa`): drop the `drop` rows, move the
+    `move` rows to the QA's lon/lat (overridden=True). `qa`: config.GaugeQAConfig."""
+    path = Path(binp.folder) / QA_DECISIONS
+    hint = f"run `python -m gauge_qa --basins {binp.basin_id}` in {binp.root} first"
+    problem = None
+    if not path.exists():
+        problem = f"basin {binp.basin_id} has no gauge QA decisions ({path})"
+    elif binp.stations is not None and path.stat().st_mtime < Path(binp.stations).stat().st_mtime:
+        problem = f"{path} is older than {binp.stations} (stations changed after the QA)"
+    if problem:
+        if qa.required:
+            raise RuntimeError(f"{problem}: {hint}")
+        log.warning("%s; continuing without gauge QA (gauge_qa.required: false)", problem)
+        if not path.exists():
+            return st
+    d = pd.read_csv(path, dtype={"station_code": str})
+    d["key"] = d["station_code"].str.strip().str.upper()
+    d = d.drop_duplicates("key", keep="last").set_index("key")
+    key = st["station_code"].str.strip().str.upper()
+    missing = sorted(set(key) - set(d.index))
+    if missing:
+        msg = f"{len(missing)} gauge(s) not covered by {path} (e.g. {missing[:5]})"
+        if qa.required:
+            raise RuntimeError(f"{msg}: {hint}")
+        log.warning(msg)
+    action = key.map(d["action"]).fillna("keep")
+    mv = (action == "move").to_numpy()
+    st.loc[mv, "lon"] = key[mv].map(d["lon"]).astype(float)
+    st.loc[mv, "lat"] = key[mv].map(d["lat"]).astype(float)
+    st.loc[mv, "overridden"] = True
+    st.loc[mv, "override_note"] = "gauge_qa: " + key[mv].map(d["reason"]).fillna("").astype(str)
+    drop = (action == "drop").to_numpy()
+    log.info("gauge QA (%s): %d keep, %d move, %d drop", path.name, int((~mv & ~drop).sum()), int(mv.sum()),
+             int(drop.sum()))
+    for code, why in zip(st.loc[drop, "station_code"], key[drop].map(d["reason"])):
+        log.info("  dropped %s: %s", code, why)
+    return st[~drop].reset_index(drop=True)
+
+
+def load_stations(binp, overrides_path=None, extra=None, qa=None) -> pd.DataFrame:
     """The basin's stations (station_code, name, river, lon, lat) with `overridden` and `override_note`.
     `overrides_path`: optional CSV station_code, lon, lat, note (hand-checked coordinates).
-    `extra`: config.ExtraStationsConfig, gauges added to the ingestion list (no streamflow needed)."""
+    `extra`: config.ExtraStationsConfig, gauges added to the ingestion list (no streamflow needed).
+    `qa`: config.GaugeQAConfig, apply the gauge QA's keep / move / drop first (None: not applied; the
+    QA itself loads the stations this way)."""
     st = ingestion.stations(binp)
     ex = extra_stations(binp, extra)
     if ex is not None and len(ex):
@@ -56,6 +101,8 @@ def load_stations(binp, overrides_path=None, extra=None) -> pd.DataFrame:
         log.info("%d extra station(s) from %s (%d already in data_ingestion)", len(new), extra.file,
                  len(ex) - len(new))
     st["overridden"], st["override_note"] = False, ""
+    if qa is not None:
+        st = apply_qa_decisions(st, binp, qa)
     if overrides_path is not None and Path(overrides_path).exists():
         ov = pd.read_csv(overrides_path, dtype={"station_code": str}, comment="#")
         if len(ov):

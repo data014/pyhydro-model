@@ -215,7 +215,7 @@ def _run_basin(cfg, binp, paths, poly_ll, grid, gates, save_rasters, info, part=
 
     # ------------------------------------------------------------ 2. gauges, then mini-catchments
     t1 = time.time()
-    st = gauges.load_stations(binp, cfg.gauge_overrides, cfg.extra_stations)
+    st = gauges.load_stations(binp, cfg.gauge_overrides, cfg.extra_stations, cfg.gauge_qa)
     snap_poly = polygon
     if part is not None:
         st = st[st["station_code"].isin(part.station_codes)].reset_index(drop=True)

@@ -46,6 +46,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import psutil
 import torch
 
 from .data import load_gauge_data, read_streamflow, read_table
@@ -69,7 +70,7 @@ from .model import build_model
 from .outliers import treat_outliers
 from .settings import OUTPUTS_DIR, Config
 from .target import build_target
-from .training import DEVICE, fit_fixed_epochs, predict
+from .training import GIB, DEVICE, fit_fixed_epochs, free_gpu_memory, limit_gpu_memory, plan_chunk_days, predict
 
 UNIT_LEVEL_OF_MODEL = {"LLSTM": "gauge", "DLSTM": "mini"}
 SELECTED_FILE = "selected_gauges.csv"
@@ -105,11 +106,16 @@ class LocalRunConfig:
     # any other Config field for every gauge, e.g. {"hidden_size": 64}
     config_overrides: dict = field(default_factory=dict)
     run_tag: str = ""                                   # output folder suffix: local_<tag>, regional_<tag>, ...
+    # --- memory left for other programs: the GPU cap and the free system RAM the run waits for ---
+    gpu_reserve_gb: float = 2.0                         # GPU memory that stays free (the run is capped below it)
+    ram_reserve_gb: float = 2.0                         # system RAM that stays free (the run waits before a gauge)
+    gauges: tuple = ()                                  # train only these selected gauges; () = every one
 
     def __post_init__(self):
         self.basin = str(self.basin).zfill(2)
         self.outputs_dir = Path(self.outputs_dir)
-        self.seeds, self.models = tuple(self.seeds), tuple(self.models)
+        self.seeds, self.models, self.gauges = tuple(self.seeds), tuple(self.models), tuple(self.gauges)
+        assert self.gpu_reserve_gb >= 0 and self.ram_reserve_gb >= 0, "memory reserves must be >= 0 GB"
         assert 0 < self.availability_threshold < 1, "availability_threshold is a fraction, e.g. 0.8"
         assert self.epochs >= 1, "epochs must be >= 1"
         assert self.eval_every >= 0, "eval_every must be >= 0 (0 = score the last epoch only)"
@@ -250,15 +256,43 @@ def remove_stale(path):
         raise SystemExit(f"cannot overwrite {path}: close it (Excel?) and rerun") from error
 
 
-def train_seed(cfg, data, target, inputs, epochs, days):
+RAM_WORKING_GB = 1.0                # free RAM one gauge needs on top of the reserve (its data, predictions, plots)
+RAM_WAIT_SECONDS = 30
+
+
+def ram_free_gb():
+    return psutil.virtual_memory().available / GIB
+
+
+def wait_for_ram(reserve_gb):
+    """Pause until the system has `reserve_gb` + RAM_WORKING_GB of RAM free, so the run never takes the reserve."""
+    need, waited = reserve_gb + RAM_WORKING_GB, 0
+    while (free := ram_free_gb()) < need:
+        if waited % 300 == 0:
+            print(f"waiting: {free:.1f} GB of RAM free, need {need:.1f} GB ({reserve_gb:g} GB stays free for others)")
+        time.sleep(RAM_WAIT_SECONDS)
+        waited += RAM_WAIT_SECONDS
+
+
+def memory_line():
+    """GPU memory this process holds (peak since the last reset) and the system RAM free, for the log."""
+    gpu = (f"peak GPU {torch.cuda.max_memory_reserved() / GIB:.1f} GB, " if DEVICE.type == "cuda" else "")
+    return f"{gpu}RAM free {ram_free_gb():.1f} GB"
+
+
+def train_seed(cfg, data, target, inputs, epochs, days, chunk_days=None, budget_bytes=None):
     """One seed of one gauge: seed, build, train; then predict the train + test `days` once with the final weights.
-    Writes only the run's config json (no weights, no history).
-    Returns (HNSE, [T] prediction that is NaN off `days`)."""
+    Writes only the run's config json (no weights, no history). `chunk_days`: days per gradient-accumulation chunk
+    (see training.train_step). Returns (HNSE, [T] prediction that is NaN off `days`)."""
     seed_everything(cfg.random_seed)
     model = build_model(inputs, data, target, cfg)
-    model, history = fit_fixed_epochs(model, inputs, target, cfg, epochs)
+    model, history = fit_fixed_epochs(model, inputs, target, cfg, epochs, chunk_days=chunk_days,
+                                      budget_bytes=budget_bytes)
     hnse = best_epoch(history)
     predicted = predict(model, inputs, days)[0]
+    used_chunk_days = int(history["chunk_days"].min())
+    del model
+    free_gpu_memory()
     split_scores = {s: scores(target.observed_cms[m], predicted[m]) for s, m in target.split_masks.items()}
     print("  " + " | ".join(f"{s}: " + ", ".join(f"{k} {v:.3f}" for k, v in sc.items())
                             for s, sc in split_scores.items()) + f" | best train epoch {hnse}")
@@ -269,6 +303,9 @@ def train_seed(cfg, data, target, inputs, epochs, days):
                 "seed": cfg.random_seed, "epochs": epochs, "loss": cfg.loss_function, "lr_schedule": cfg.lr_schedule,
                 **split_scores, "train_hnse": hnse,
                 "n_obs": {s: int(m.sum()) for s, m in target.split_masks.items()}, "n_units": data.n_units,
+                "train_chunk_days": used_chunk_days,
+                "gpu_budget_gb": round(budget_bytes / GIB, 2) if budget_bytes else None,
+                "peak_gpu_gb": float(history["peak_gpu_gb"].max()),
                 "dynamic_inputs": inputs.dynamic_names, "static_inputs": data.static_names,
                 "note": "final-epoch weights (not saved); no validation set; train and test days predicted once "
                         "after training, for metrics only",
@@ -320,6 +357,11 @@ def train_basin(run_cfg: LocalRunConfig) -> dict:
     if not selected_path.exists():
         raise SystemExit(f"{selected_path} not found: run --phase select first")
     selected = pd.read_csv(selected_path, dtype={"station_code": str})
+    if run_cfg.gauges:
+        unknown = sorted(set(run_cfg.gauges) - set(selected["station_code"]))
+        if unknown:
+            raise SystemExit(f"--gauges {unknown} not in {selected_path.name}")
+        selected = selected[selected["station_code"].isin(run_cfg.gauges)]
     gauge_ids = selected["station_code"].tolist()
     names = dict(zip(selected["station_code"], selected["name"]))
     areas = dict(zip(selected["station_code"], selected["area_km2"].round(1)))
@@ -333,7 +375,11 @@ def train_basin(run_cfg: LocalRunConfig) -> dict:
                 "api_inputs": [f"{c}_api{k}" for c in lstm.api_columns for k in lstm.api_k],
                 "lr_schedule": lstm.lr_schedule,
                 "initial_forget_bias": lstm.initial_forget_bias, "gradient_clip_norm": lstm.gradient_clip_norm,
-                "gauges": gauge_ids, "torch": torch.__version__, "device": str(DEVICE)})
+                "gauges": gauge_ids, "torch": torch.__version__, "device": str(DEVICE),
+                "memory_note": "each batch_size-day step is split into day-chunks that fit the GPU cap, gradients "
+                               "accumulated over the chunks (same gradient as the whole batch); per seed: "
+                               "train_chunk_days in models/<code>/*_config.json"})
+    budget = limit_gpu_memory(run_cfg.gpu_reserve_gb)
     print(f"training {list(run_cfg.models)} on {len(gauge_ids)} gauges x seeds {list(run_cfg.seeds)}: "
           f"{run_cfg.num_layers} x {run_cfg.hidden_size} LSTM, dropout {run_cfg.dropout}, inputs "
           f"{lstm.dynamic_feature_names}" + (f" + API of {lstm.api_columns} with k {lstm.api_k}" if lstm.api_k else "")
@@ -349,28 +395,37 @@ def train_basin(run_cfg: LocalRunConfig) -> dict:
         remove_stale_plots(run_cfg, label)
         rows, errors, done = {}, [], []
         for g, gauge_id in enumerate(gauge_ids, 1):
-            start = time.time()
+            wait_for_ram(run_cfg.ram_reserve_gb)
+            start, chunk_days = time.time(), None
             print(f"\n=== {model_name} | gauge {g}/{len(gauge_ids)}: {gauge_id} ===")
             base = run_cfg.gauge_config(model_name, gauge_id, run_cfg.seeds[0])
+            data = target = inputs = None
             try:                                                    # seed-independent: load once per gauge
                 data = load_gauge_data(base)
                 data, _ = treat_outliers(data, base)
                 target = build_target(data, base)
                 inputs = make_tensors(data, target, base)
+                # chunk size from a throwaway model; every seed reseeds, so the probe changes no result
+                chunk_days = plan_chunk_days(build_model(inputs, data, target, base), inputs, base, budget)
+                free_gpu_memory()
             except Exception as error:  # log the gauge, go on
                 print(f"FAILED {model_name} {gauge_id}: {error!r}")
                 errors.append({"model": model_name, "Gauge_ID": gauge_id, "seed": None, "error": repr(error)})
+                free_gpu_memory()
             else:
                 days, predictions, hnse = scored_days(data, base), {}, {}
                 for i, seed in enumerate(run_cfg.seeds, 1):
                     print(f"-- seed {seed} (s{i})")
+                    wait_for_ram(run_cfg.ram_reserve_gb)
                     try:
                         hnse[i], predictions[i] = train_seed(
-                            replace(base, random_seed=seed), data, target, inputs, run_cfg.epochs, days)
+                            replace(base, random_seed=seed), data, target, inputs, run_cfg.epochs, days,
+                            chunk_days=chunk_days, budget_bytes=budget)
                     except Exception as error:
                         print(f"FAILED {model_name} {gauge_id} seed {seed}: {error!r}")
                         errors.append({"model": model_name, "Gauge_ID": gauge_id, "seed": seed,
                                        "error": repr(error)})
+                    free_gpu_memory()                              # after a failure too
                 low, high = flow_thresholds(target.observed_cms, target.split_masks["train"],
                                             base.low_flow_percentile, base.high_flow_percentile)
                 rows[gauge_id], ensemble = gauge_row(target.observed_cms, target.split_masks, predictions, hnse,
@@ -387,7 +442,10 @@ def train_basin(run_cfg: LocalRunConfig) -> dict:
             tables[model_name] = metrics_table(done, names, areas, rows, n_seeds)
             write_metrics(run_cfg.metrics_path(model_name, "seeds"), run_cfg.metrics_path(model_name, "ens"),
                           tables[model_name], n_seeds, errors)                       # after every gauge
-            print(f"{model_name} {gauge_id} done in {time.time() - start:.0f}s")
+            print(f"{model_name} {gauge_id} done in {time.time() - start:.0f}s "
+                  f"({chunk_days} days per chunk; {memory_line()})")
+            data = target = inputs = None                           # release the gauge before the next one
+            free_gpu_memory()
         if done:
             plot_model(run_cfg, label, tables[model_name], names)
             print(f"\nwrote {run_cfg.metrics_path(model_name, 'seeds').name} and "
@@ -445,6 +503,14 @@ def parse_args(argv=None, defaults: LocalRunConfig = None) -> tuple[str, LocalRu
     p.add_argument("--outputs-dir", type=Path, default=d.outputs_dir)
     p.add_argument("--run-tag", default=d.run_tag,
                    help="output folder suffix, e.g. swap -> models/local_swap/ (default: none)")
+    p.add_argument("--gpu-reserve-gb", type=float, default=d.gpu_reserve_gb,
+                   help="GPU memory kept free for other programs: the run is capped at (free now - this) and splits "
+                        "each training batch into day-chunks that fit (default %(default)s)")
+    p.add_argument("--ram-reserve-gb", type=float, default=d.ram_reserve_gb,
+                   help="system RAM kept free: the run waits before a gauge or seed until this + 1 GB is free "
+                        "(default %(default)s)")
+    p.add_argument("--gauges", nargs="+", default=list(d.gauges),
+                   help="train only these gauges of selected_gauges.csv (default: all)")
     a = p.parse_args(argv)
     run_cfg = LocalRunConfig(
         basin=a.basin, availability_threshold=a.threshold, start_date=a.start_date,
@@ -452,7 +518,8 @@ def parse_args(argv=None, defaults: LocalRunConfig = None) -> tuple[str, LocalRu
         epochs=a.epochs, seeds=tuple(a.seeds), models=tuple(a.models), outputs_dir=a.outputs_dir,
         run_tag=a.run_tag, batch_size=a.batch_size, seq_length=a.seq_length, hidden_size=a.hidden_size,
         num_layers=a.num_layers, dropout=a.dropout, loss_function=a.loss, weight_decay=a.weight_decay,
-        eval_every=a.eval_every, api_k=tuple(a.api_k))
+        eval_every=a.eval_every, api_k=tuple(a.api_k), gpu_reserve_gb=a.gpu_reserve_gb,
+        ram_reserve_gb=a.ram_reserve_gb, gauges=tuple(a.gauges))
     return a.phase, run_cfg
 
 

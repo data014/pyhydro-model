@@ -192,6 +192,20 @@ def build_ingestion(tmp_path, lulc_extra_class=None, drop_grd_year=None, with_gl
     return tmp_path
 
 
+def add_gauges(base, *gauges, flow=0.05):
+    """Append (code, name, row, col) stations, each with a constant flow record, to the synthetic tree."""
+    folder = base / "data_ingestion" / "data" / "basins" / "99_test_river" / "streamflow"
+    st = pd.read_csv(folder / "stations.csv", dtype={"station_code": str})
+    q = pd.read_csv(folder / "streamflow.csv")
+    for code, name, row, col in gauges:
+        lon, lat = cell_lonlat(row, col)
+        st.loc[len(st)] = {"station_id": 100 + len(st), "station_code": code, "station_name": name,
+                           "river_name": "Y", "lat": lat, "lon": lon}
+        q[code] = flow
+    st.to_csv(folder / "stations.csv", index=False)
+    q.to_csv(folder / "streamflow.csv", index=False)
+
+
 def make_config(base, **overrides) -> Path:
     """Write a config for the synthetic ingestion tree; dict overrides merge one level deep."""
     cfg = {
@@ -199,7 +213,7 @@ def make_config(base, **overrides) -> Path:
         "ingestion": "data_ingestion",
         "grid": {"resolution_m": 30, "buffer_m": 0},
         "period": {"start": "2000-01-01", "end": "2001-12-31"},
-        "snapping": {"radius_m": 300, "radius_max_m": 600},
+        "snapping": {"radius_m": 300, "radius_max_m": 600, "min_gauge_area_km2": 0},
         "streams": {"threshold_km2": 0.5},
         "partition": {"min_unit_area_km2": 1.0, "pfafstetter": {"target_unit_area_km2": 3.0, "depth_max": 3}},
         "streamflow": {"qc_max_mm_per_day": 1000},

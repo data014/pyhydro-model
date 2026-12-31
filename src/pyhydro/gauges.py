@@ -23,6 +23,9 @@ from . import attributes, ingestion, snapping
 
 log = logging.getLogger(__name__)
 
+SMALL = "unconfirmed_small"  # snapped onto a stream below snapping.min_gauge_area_km2: no mini-catchment
+CONFLUENCE_RATIO = 1.2  # WARN if a river in snapping reach drains this many times the snapped cell's area
+
 
 def _norm(name) -> str:
     return re.sub(r"[^a-z0-9]", "", str(name).lower())
@@ -43,55 +46,11 @@ def extra_stations(binp, extra) -> pd.DataFrame | None:
                          "lon": lon.astype(float), "lat": lat.astype(float)}).reset_index(drop=True)
 
 
-QA_DECISIONS = Path("gauge_qa") / "decisions.csv"  # inside the basin folder of data_ingestion
-
-
-def apply_qa_decisions(st: pd.DataFrame, binp, qa) -> pd.DataFrame:
-    """Apply the gauge QA's decisions (data_ingestion `python -m gauge_qa`): drop the `drop` rows, move the
-    `move` rows to the QA's lon/lat (overridden=True). `qa`: config.GaugeQAConfig."""
-    path = Path(binp.folder) / QA_DECISIONS
-    hint = f"run `python -m gauge_qa --basins {binp.basin_id}` in {binp.root} first"
-    problem = None
-    if not path.exists():
-        problem = f"basin {binp.basin_id} has no gauge QA decisions ({path})"
-    elif binp.stations is not None and path.stat().st_mtime < Path(binp.stations).stat().st_mtime:
-        problem = f"{path} is older than {binp.stations} (stations changed after the QA)"
-    if problem:
-        if qa.required:
-            raise RuntimeError(f"{problem}: {hint}")
-        log.warning("%s; continuing without gauge QA (gauge_qa.required: false)", problem)
-        if not path.exists():
-            return st
-    d = pd.read_csv(path, dtype={"station_code": str})
-    d["key"] = d["station_code"].str.strip().str.upper()
-    d = d.drop_duplicates("key", keep="last").set_index("key")
-    key = st["station_code"].str.strip().str.upper()
-    missing = sorted(set(key) - set(d.index))
-    if missing:
-        msg = f"{len(missing)} gauge(s) not covered by {path} (e.g. {missing[:5]})"
-        if qa.required:
-            raise RuntimeError(f"{msg}: {hint}")
-        log.warning(msg)
-    action = key.map(d["action"]).fillna("keep")
-    mv = (action == "move").to_numpy()
-    st.loc[mv, "lon"] = key[mv].map(d["lon"]).astype(float)
-    st.loc[mv, "lat"] = key[mv].map(d["lat"]).astype(float)
-    st.loc[mv, "overridden"] = True
-    st.loc[mv, "override_note"] = "gauge_qa: " + key[mv].map(d["reason"]).fillna("").astype(str)
-    drop = (action == "drop").to_numpy()
-    log.info("gauge QA (%s): %d keep, %d move, %d drop", path.name, int((~mv & ~drop).sum()), int(mv.sum()),
-             int(drop.sum()))
-    for code, why in zip(st.loc[drop, "station_code"], key[drop].map(d["reason"])):
-        log.info("  dropped %s: %s", code, why)
-    return st[~drop].reset_index(drop=True)
-
-
-def load_stations(binp, overrides_path=None, extra=None, qa=None) -> pd.DataFrame:
-    """The basin's stations (station_code, name, river, lon, lat) with `overridden` and `override_note`.
-    `overrides_path`: optional CSV station_code, lon, lat, note (hand-checked coordinates).
-    `extra`: config.ExtraStationsConfig, gauges added to the ingestion list (no streamflow needed).
-    `qa`: config.GaugeQAConfig, apply the gauge QA's keep / move / drop first (None: not applied; the
-    QA itself loads the stations this way)."""
+def load_stations(binp, overrides_path=None, extra=None) -> pd.DataFrame:
+    """The basin's stations (station_code, name, river, lon, lat) with `overridden`, `override_note`, `confirmed`.
+    `overrides_path`: optional CSV station_code, lon, lat, note, confirmed. Coordinates are hand-checked ones, or
+    empty to keep the reported position. confirmed = yes accepts a catchment below snapping.min_gauge_area_km2.
+    `extra`: config.ExtraStationsConfig, gauges added to the ingestion list (no streamflow needed)."""
     st = ingestion.stations(binp)
     ex = extra_stations(binp, extra)
     if ex is not None and len(ex):
@@ -100,9 +59,7 @@ def load_stations(binp, overrides_path=None, extra=None, qa=None) -> pd.DataFram
         st = pd.concat([st, new], ignore_index=True)
         log.info("%d extra station(s) from %s (%d already in data_ingestion)", len(new), extra.file,
                  len(ex) - len(new))
-    st["overridden"], st["override_note"] = False, ""
-    if qa is not None:
-        st = apply_qa_decisions(st, binp, qa)
+    st["overridden"], st["override_note"], st["confirmed"] = False, "", False
     if overrides_path is not None and Path(overrides_path).exists():
         ov = pd.read_csv(overrides_path, dtype={"station_code": str}, comment="#")
         if len(ov):
@@ -110,9 +67,14 @@ def load_stations(binp, overrides_path=None, extra=None, qa=None) -> pd.DataFram
             ov = ov.drop_duplicates("key", keep="last").set_index("key")
             key = st["station_code"].str.upper()
             hit = key.isin(ov.index)
-            st.loc[hit, "lon"] = key[hit].map(ov["lon"]).astype(float)
-            st.loc[hit, "lat"] = key[hit].map(ov["lat"]).astype(float)
-            st.loc[hit, "overridden"] = True
+            assert (ov["lon"].isna() == ov["lat"].isna()).all(), f"{overrides_path}: a row has only one of lon, lat"
+            moved = key.isin(ov.index[ov["lon"].notna()])
+            st.loc[moved, "lon"] = key[moved].map(ov["lon"]).astype(float)
+            st.loc[moved, "lat"] = key[moved].map(ov["lat"]).astype(float)
+            st.loc[moved, "overridden"] = True
+            if "confirmed" in ov:
+                yes = ov["confirmed"].astype(str).str.strip().str.lower().isin(["yes", "true", "1", "1.0"])
+                st["confirmed"] = key.isin(ov.index[yes])
             if "note" in ov:
                 st.loc[hit, "override_note"] = key[hit].map(ov["note"]).fillna("").astype(str)
             log.info("gauge overrides applied to %d station(s)", int(hit.sum()))
@@ -120,8 +82,8 @@ def load_stations(binp, overrides_path=None, extra=None, qa=None) -> pd.DataFram
 
 
 def snap_stations(st: pd.DataFrame, polygon, crs, uparea, transform, cfg, gate) -> pd.DataFrame:
-    """One row per station: status (ok | outside_basin | not_snapped: <reason>), snap diagnostics and
-    the outlet cell (outlet_idx on the working grid)."""
+    """One row per station: status (ok | unconfirmed_small | outside_basin | not_snapped: <reason>), snap
+    diagnostics and the outlet cell (outlet_idx on the working grid)."""
     to_crs = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
     xs, ys = to_crs.transform(st["lon"].to_numpy(float), st["lat"].to_numpy(float))
     pts = gpd.GeoSeries(gpd.points_from_xy(xs, ys), crs=crs)
@@ -136,12 +98,17 @@ def snap_stations(st: pd.DataFrame, polygon, crs, uparea, transform, cfg, gate) 
     rep = rep.set_index("station_code")
     out = st.copy()
     out["status"] = np.where(inside, "", "outside_basin")
-    for col in ("snap_dist_m", "dem_uparea_km2", "outlet_idx", "outlet_x", "outlet_y"):
+    out["report_x"], out["report_y"] = xs, ys
+    for col in ("snap_dist_m", "dem_uparea_km2", "mainstem_uparea_km2", "outlet_idx", "outlet_x", "outlet_y"):
         out[col] = out["station_code"].map(rep[col]) if len(rep) else np.nan
     snapped = out["station_code"].map(rep["status"]) if len(rep) else pd.Series("", index=out.index)
     reason = out["station_code"].map(rep["reject_reason"]) if len(rep) else pd.Series("", index=out.index)
     ok = inside & (snapped == "snapped").to_numpy()
     out.loc[ok, "status"] = "ok"
+    small = ok & (out["dem_uparea_km2"] < cfg.snapping.min_gauge_area_km2).to_numpy()
+    if "confirmed" in out:
+        small &= ~out["confirmed"].to_numpy(bool)
+    out.loc[small, "status"] = SMALL
     bad = inside & ~ok
     out.loc[bad, "status"] = "not_snapped: " + reason[bad].fillna("").astype(str)
     out["outlet_idx"] = pd.to_numeric(out["outlet_idx"], errors="coerce").astype("Int64")
@@ -149,10 +116,100 @@ def snap_stations(st: pd.DataFrame, polygon, crs, uparea, transform, cfg, gate) 
     lon, lat = to_ll.transform(out["outlet_x"].to_numpy(float), out["outlet_y"].to_numpy(float))
     out["snapped_lon"], out["snapped_lat"] = lon, lat
     for r in out.itertuples(index=False):
+        snapped = r.status in ("ok", SMALL)
         gate.check("gauge_snapped", r.status == "ok", f"{r.station_code} {r.name}: {r.status}"
-                   + (f", {r.snap_dist_m:.0f} m, {r.dem_uparea_km2:.1f} km2" if r.status == "ok" else ""),
-                   warn_only=True)
+                   + (f", {r.snap_dist_m:.0f} m, {r.dem_uparea_km2:.1f} km2" if snapped else ""), warn_only=True)
+        if snapped:
+            ratio = r.mainstem_uparea_km2 / r.dem_uparea_km2
+            gate.check("gauge_near_confluence", ratio <= CONFLUENCE_RATIO,
+                       f"{r.station_code} {r.name}: snapped to {r.dem_uparea_km2:.0f} km2, the largest river in reach "
+                       f"drains {r.mainstem_uparea_km2:.0f} km2 ({ratio:.2f}x)", warn_only=True)
     return out.reset_index(drop=True)
+
+
+def _drains_to(ds, a: int, b: int) -> bool:
+    """True if the D8 path from cell `a` reaches cell `b`. `ds`: flw.idxs_ds."""
+    while a != b:
+        nxt = int(ds[a])
+        if nxt == a or nxt < 0:
+            return False
+        a = nxt
+    return True
+
+
+def _river_key(name) -> str:
+    s = _norm(name)
+    return "" if s in ("", "nan", "none") else re.sub(r"(river|nadi)$", "", s)
+
+
+def share_outlets(snap: pd.DataFrame, flw, cfg, gate) -> pd.DataFrame:
+    """Gauges that share one outlet: those on the same cell, and those on one stream within
+    `snapping.share_outlet_m` whose upstream areas differ by at most `share_outlet_area_frac`. Every member
+    takes the cell, coordinates and upstream area of the most downstream one, and keeps its own row and record.
+    Each gauge is compared with the outlet of a group, never with its members, so a group cannot grow along a
+    river. Adds `shared_outlet_with` (the other codes, joined with ;)."""
+    out = snap.copy()
+    out["shared_outlet_with"] = ""
+    ok = out[out["status"] == "ok"].sort_values("dem_uparea_km2", ascending=False, kind="stable")
+    max_m, max_frac = cfg.snapping.share_outlet_m, cfg.snapping.share_outlet_area_frac
+    ds = flw.idxs_ds
+    groups: list[dict] = []
+    for r in ok[["outlet_idx", "outlet_x", "outlet_y", "dem_uparea_km2"]].itertuples():
+        idx, up = int(r.outlet_idx), float(r.dem_uparea_km2)
+        best, best_d, below = None, np.inf, False
+        for g in groups:
+            d = float(np.hypot(r.outlet_x - g["x"], r.outlet_y - g["y"]))
+            if d >= best_d:
+                continue
+            if idx == g["idx"]:
+                best, best_d, below = g, 0.0, False
+            elif d <= max_m and abs(1 - up / g["up"]) <= max_frac:
+                # float32 areas can tie on a large river, so the gauge met later may be the downstream one
+                if _drains_to(ds, idx, g["idx"]):
+                    best, best_d, below = g, d, False
+                elif _drains_to(ds, g["idx"], idx):
+                    best, best_d, below = g, d, True
+        if best is None:
+            best = {"members": []}
+            groups.append(best)
+        best["members"].append(r.Index)
+        if below or len(best["members"]) == 1:
+            best.update(row=r.Index, idx=idx, x=r.outlet_x, y=r.outlet_y, up=up)
+    cols = ["outlet_idx", "outlet_x", "outlet_y", "dem_uparea_km2", "snapped_lon", "snapped_lat"]
+    shared = [g for g in groups if len(g["members"]) > 1]
+    for g in shared:
+        m = g["members"]
+        for c in cols:
+            out.loc[m, c] = out.at[g["row"], c]
+        out.loc[m, "snap_dist_m"] = np.hypot(out.loc[m, "report_x"] - g["x"], out.loc[m, "report_y"] - g["y"])
+        codes = out.loc[m, "station_code"].tolist()
+        for i, code in zip(m, codes):
+            out.at[i, "shared_outlet_with"] = ";".join(c for c in codes if c != code)
+        rivers = {k for k in out.loc[m, "river"].map(_river_key) if k}
+        who = ", ".join(f"{r.station_code} {r.name} ({r.river})"
+                        for r in out.loc[m, ["station_code", "name", "river"]].itertuples(index=False))
+        gate.check("gauges_share_outlet", len(rivers) <= 1, f"{g['up']:.0f} km2: {who}"
+                   + ("" if len(rivers) <= 1 else " -- different river names: one may be on the wrong river"),
+                   warn_only=True)
+    gate.info("shared_outlets", f"{sum(len(g['members']) for g in shared)} gauges share {len(shared)} outlets")
+    return out
+
+
+def add_local_area(table: pd.DataFrame) -> pd.DataFrame:
+    """gauges.csv with `local_area_km2` after `area_km2`: the area below the next gauges upstream (those not
+    themselves upstream of another nested gauge). Gauges sharing an outlet count once."""
+    if "area_km2" not in table.columns:  # no gauge is ok
+        return table
+    ok = table[table["status"] == "ok"].set_index("station_code")
+    ups = {c: set(v.split(";")) if isinstance(v, str) and v else set() for c, v in ok["upstream_gauges"].items()}
+    local = {}
+    for code, up in ups.items():
+        nearest = up - set().union(*(ups[u] for u in up))
+        above = {ok.at[u, "outlet_mini_id"]: float(ok.at[u, "area_km2"]) for u in nearest}
+        local[code] = float(ok.at[code, "area_km2"]) - sum(above.values())
+    out = table.drop(columns="local_area_km2", errors="ignore")
+    out.insert(out.columns.get_loc("area_km2") + 1, "local_area_km2", out["station_code"].map(local).astype(float))
+    return out
 
 
 def io_lines(path, bounds, crs, pad_m):

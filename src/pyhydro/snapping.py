@@ -12,8 +12,9 @@ hillslope. Per gauge:
 * keep the mainstem candidates (uparea >= mainstem_uparea_frac x the largest), then take
   the one closest to the reported gauge. Not the nearest stream cell: at Holehonnur the
   nearest drains 31 km2, the mainstem cell 121 m away drains 3415 km2;
-* record-quality gates (pass-through by default), then two gauges on one cell: the
-  closer snap keeps it, the other is rejected.
+* record-quality gates (pass-through by default).
+
+Two gauges may snap to one cell: both are kept and share the outlet (gauges.share_outlets).
 """
 
 from __future__ import annotations
@@ -101,22 +102,6 @@ def snap_one(gauge_pt, reach_geom, uparea_km2, transform, scfg, min_uparea):
     }
 
 
-def resolve_duplicates(records: list[dict]) -> int:
-    """Reject the further of two gauges snapped to one cell (zero-area incremental basin)."""
-    by_cell: dict[int, list[dict]] = {}
-    for rec in records:
-        if rec["status"] == "snapped":
-            by_cell.setdefault(rec["outlet_idx"], []).append(rec)
-    n = 0
-    for recs in by_cell.values():
-        if len(recs) > 1:
-            recs.sort(key=lambda r: r["snap_dist_m"])
-            for rec in recs[1:]:
-                rec["status"], rec["reject_reason"] = "rejected", "duplicate_outlet_cell"
-                n += 1
-    return n
-
-
 def snap_gauges(gauges, rivers, uparea_km2, transform, scfg, min_uparea) -> pd.DataFrame:
     """One report row per gauge, in input order (`rivers` may be None)."""
     nrow, ncol = uparea_km2.shape
@@ -158,7 +143,6 @@ def snap_gauges(gauges, rivers, uparea_km2, transform, scfg, min_uparea) -> pd.D
             rec["reject_reason"] = "record_too_short"
             continue
         rec["status"] = "snapped"
-    resolve_duplicates(records)
     df = pd.DataFrame(records).reindex(columns=REPORT_COLS)
     ok = df["status"] == "snapped"
     for c in ("outlet_idx", "outlet_row", "outlet_col"):

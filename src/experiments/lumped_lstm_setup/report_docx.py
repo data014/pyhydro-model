@@ -2,7 +2,7 @@
 
 Called by `python -m experiments.lumped_lstm_setup.report`; writes docs/lumped_vs_discretized/
 lumped_vs_discretized_krishna.docx from the tables and figures that report.analyse() made. The numbers in the text
-come from those results; the sentences that interpret them were written for this pair of runs.
+come from those results; the sentences that interpret them were written for these runs.
 """
 import datetime
 import re
@@ -13,8 +13,9 @@ from docx import Document
 from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.shared import Cm, Pt, RGBColor
+from scipy.stats import spearmanr
 
-from .report import AREA_LABELS, GAIN_LIM, MODELS, OUT, TRAIN
+from .report import AREA_LABELS, GAIN_LIM, MODELS, OUT, SPLIT_CLIP, TRAIN
 
 TEST = ("2000-06-01", "2010-05-31")
 FILE = "lumped_vs_discretized_krishna.docx"
@@ -144,6 +145,21 @@ def row_of(table, cls):
     return table.set_index("class").loc[cls]
 
 
+def split_facts(res):
+    """Numbers of section 10: the gain split into discretizing (5 statics) and adding relative_travel_time."""
+    g, steps = res["per_gauge"], res["tables"]["split"].set_index("step")
+    big = g["area_km2"] >= 10000
+    cols = {"discretizing": "gain_discretizing", "travel time": "gain_travel_time", "both": "gain"}
+    return dict(
+        steps=steps, medians=res["tables"]["split_medians"].set_index("run"),
+        big={s: f"{int((g.loc[big, c] > 0).sum())}/{int(big.sum())}" for s, c in cols.items()},
+        big_gain={s: g.loc[big, c].median() for s, c in cols.items()},
+        rho={s: spearmanr(g["area_km2"], g[c])[0] for s, c in cols.items()},
+        gauge=g.assign(name=g["name"].str.replace(" (seasonal)", "", regex=False)).set_index("name"),
+        card={s: res["split_detail"][s][0].set_index("metric") for s in cols},
+    )
+
+
 def gain_names(g, names):
     return ", ".join(f"{g.loc[g['name'] == n, 'name'].iloc[0].replace(' (seasonal)', '')} "
                      f"{g.loc[g['name'] == n, 'gain'].iloc[0]:+.2f}" for n in names)
@@ -152,6 +168,8 @@ def gain_names(g, names):
 # ---------------------------------------------------------------------------------------------------- report
 def write_docx(res) -> str:
     F, g, T, figs = facts(res), res["per_gauge"], res["tables"], res["figs"]
+    S = split_facts(res)
+    s_disc, s_tt, s_gauge = S["steps"].loc["discretizing"], S["steps"].loc["travel time"], S["gauge"]
     R = Report()
     lo, hi = F["ci"]
     area_t, dor_t, sto_t, dam_t, ari_t = (T[k] for k in ("area", "dor", "storage", "dam", "aridity"))
@@ -163,7 +181,7 @@ def write_docx(res) -> str:
 
     # 1 summary
     R.h("1. Summary")
-    R.bullet(f"**The discretized model is better overall.** Median test NSE {F['med_b']:.3f} against "
+    R.bullet(f"**The discretized model with relative_travel_time is better overall.** Median test NSE {F['med_b']:.3f} against "
              f"{F['med_a']:.3f} for the lumped model. It is better at {F['wins']} gauges (Wilcoxon p = "
              f"{F['p']:.3f}), and the median per-gauge gain is {F['gain_med']:+.3f} (95 % CI {lo:+.3f} to "
              f"{hi:+.3f}).")
@@ -180,8 +198,11 @@ def write_docx(res) -> str:
              f"{F['max_loss']:.2f} NSE). Most are humid Western Ghats gauges such as Koyna, Warunji and Shimoga.")
     R.bullet(f"**The weakest gauges are in the Bhima sub-basin** (Dhond, Narsingpur, Sarati, Takli, Kokangaon). The "
              f"discretized model improves them most, but all five stay below NSE 0 under both models.")
-    R.bullet("**One caveat:** the discretized run also has relative_travel_time as a sixth static, so part of the "
-             "gain may come from that input rather than from the approach itself.")
+    R.bullet(f"**Discretizing alone is not enough.** With the same 5 statics as the lumped model, the discretized "
+             f"model is better at only {s_disc['better at']} gauges (median gain {s_disc['median gain']:+.3f}, p = "
+             f"{s_disc['p']:.2f}). The significant gain above needs both the mini-catchments and the sixth static, "
+             f"relative_travel_time, and the advantage at large catchments appears only with that static "
+             f"(Section 10).")
 
     # 2 runs
     R.h("2. The two runs")
@@ -189,7 +210,9 @@ def write_docx(res) -> str:
         "catchment is represented (Table 1). In the lumped model, one node is the whole gauge watershed, with its "
         "rainfall and temperature averaged over it. In the discretized model, each mini-catchment upstream of the "
         "gauge is a node with its own forcing and statics; the model predicts the flow of each, and their sum is "
-        "the gauge's flow.")
+        "the gauge's flow. The discretized run also has a sixth static, relative_travel_time. A third run, "
+        "discretized with the lumped model's 5 statics, shows how much that input matters; it is used only in "
+        "Section 10 and Appendix A. Everywhere else, \"discretized\" means the run with 6 statics.")
     setup = pd.DataFrame([
         ["Run folder", "phase2/kratzert_exp_A45_statics", "phase3/regional-lstm-statics-discretized"],
         ["Nodes", "1 per gauge watershed (29)", "1 per mini-catchment (1,268 rows, 501 distinct)"],
@@ -308,7 +331,8 @@ def write_docx(res) -> str:
         f"{a_mid['median gain']:+.3f} for 10,000-30,000 km² ({a_mid['discretized better at']}) and "
         f"{a_big['median gain']:+.3f} above 30,000 km² ({a_big['discretized better at']}). Probably, a large "
         f"catchment holds many mini-catchments with different rainfall and different travel times to the gauge, and the "
-        f"discretized model sees them separately while the lumped model averages them away.")
+        f"discretized model sees them separately while the lumped model averages them away. The travel time matters "
+        f"most here: without relative_travel_time as an input, the area effect disappears (Section 10).")
     group_fmt = {"median test NSE, lumped": f3, "median test NSE, discretized": f3, "median gain": signed}
     R.table(area_t.rename(columns={"class": "Area (km²)"}),
             "Test NSE by catchment-area class: number of gauges, median NSE of each model, median gain "
@@ -407,47 +431,120 @@ def write_docx(res) -> str:
         f"(ρ = {drivers.loc['degree of regulation', 'rho with NSE gain']:.2f}) and aridity "
         f"(ρ = {drivers.loc['aridity index P/PET', 'rho with NSE gain']:.2f}) matter less and are not significant. "
         f"With 29 gauges the factors cannot be fully separated, but the simplest reading is that the discretized "
-        f"model helps where one watershed node hides the most: large catchments with many sub-areas.")
+        f"model helps where one watershed node hides the most: large catchments with many sub-areas. Section 10 "
+        f"shows that it does so only when it also knows the travel time.")
     R.table(dt, "Spearman rank correlation of the NSE gain (discretized - lumped) with each gauge attribute, and "
                 "of each attribute with catchment area (29 gauges). Positive ρ: the gain rises with the "
                 "attribute.", fmt={"rho with NSE gain": f2, "p": f3, "rho with catchment area": f2})
 
-    # 10 conclusions
-    R.h("10. Conclusions and caveats")
-    R.bullet(f"**Use the discretized model for large gauges and for floods.** It is better at every gauge above "
+    # 10 split of the gain
+    R.h("10. Discretizing or travel time?")
+    med, card_t = S["medians"], S["card"]["travel time"]
+    both = S["steps"].loc["both"]
+
+    def nse(name, col):
+        return f"{s_gauge.loc[name, col]:.2f}"
+
+    R.p(f"The discretized model differs from the lumped one in two ways: the mini-catchments and the sixth static, "
+        f"relative_travel_time. A third run, discretized with only the lumped model's 5 statics and otherwise the "
+        f"same setup and seeds, splits the gain into these two steps (Table 8, Figure 8).")
+    R.p(f"**Neither step is significant on its own; together they are.** The median test NSE rises at each step, "
+        f"{med.loc['L5', 'NSE']:.3f} to {med.loc['D5', 'NSE']:.3f} to {med.loc['D6', 'NSE']:.3f}. But gauge by "
+        f"gauge, discretizing alone helps about as many gauges as it hurts ({s_disc['better at']} better, p = "
+        f"{s_disc['p']:.2f}), and so, nearly, does adding travel time ({s_tt['better at']}, p = {s_tt['p']:.2f}). "
+        f"Only the two together give a gain at most gauges ({both['better at']}, p = {both['p']:.3f}). So the "
+        f"gain cannot be credited to discretizing alone.")
+    names = {"L5": "lumped, 5 statics", "D5": "discretized, 5 statics", "D6": "discretized, 6 statics"}
+    st = S["steps"].reset_index()
+    st = pd.DataFrame({
+        "Step": st["step"].map({"discretizing": "Discretizing", "travel time": "Adding travel time",
+                                "both": "Both"}),
+        "From": st["from"].map(names), "To": st["to"].map(names),
+        "Median NSE": [f"{a:.3f} to {b_:.3f}" for a, b_ in zip(st["median NSE from"], st["median NSE to"])],
+        "Median gain (95 % CI)": [f"{m:+.3f} ({a:+.3f} to {b_:+.3f})" for m, a, b_ in
+                                  zip(st["median gain"], st["ci low"], st["ci high"])],
+        "Better at": st["better at"], "p": st["p"],
+        "Better at, 10,000 km² or more": st["step"].map(S["big"])})
+    R.table(st, "The gain in test NSE split into its two steps, over the 29 gauges (3-seed ensembles). Median gain: "
+                "the median of the per-gauge gains, which is not the difference of the two medians. CI: bootstrap "
+                "confidence interval; p: Wilcoxon signed-rank test. Better at: gauges where the run in the \"To\" "
+                "column has the higher NSE; the last column counts only the large gauges.",
+            fmt={"p": f3}, font=8, widths=[2.1, 2.3, 2.5, 2.2, 3.2, 1.5, 1.2, 2.2])
+    R.p(f"**Travel time is what helps the large downstream gauges.** Without it, the discretized model is better "
+        f"than the lumped one at only {S['big']['discretizing']} gauges of 10,000 km² or more, and the gain no longer "
+        f"rises with area (Spearman ρ = {S['rho']['discretizing']:.2f}, against {S['rho']['both']:.2f} with travel "
+        f"time). Adding it lifts Mantralayam from {nse('Mantralayam', 'nse_no_rtt')} to "
+        f"{nse('Mantralayam', 'nse_B')} and Bawapuram from {nse('Bawapuram', 'nse_no_rtt')} to "
+        f"{nse('Bawapuram', 'nse_B')}, in all three seeds. A likely reason: the model sums the mini-catchments' "
+        f"flows without routing them, so relative_travel_time is its only direct information on how late each "
+        f"one's water arrives. It also helps on high flows (lower high-flow MAE at "
+        f"{card_t.loc['High-flow MAE m3/s', 'B wins']} gauges, p = {card_t.loc['High-flow MAE m3/s', 'p']:.3f}).")
+    R.p(f"**In the Bhima sub-basin it is the other way round.** Discretizing alone brings the largest gains of the "
+        f"whole comparison, and travel time takes part of them back: Dhond goes from {nse('Dhond', 'nse_A')} "
+        f"(lumped) to {nse('Dhond', 'nse_no_rtt')} with 5 statics and {nse('Dhond', 'nse_B')} with 6, and Sarati "
+        f"from {nse('Sarati', 'nse_A')} to {nse('Sarati', 'nse_no_rtt')} and {nse('Sarati', 'nse_B')}. At both, the "
+        f"5-static run beats the 6-static one in all three seeds. The sixth static also makes the model fit the "
+        f"training years more closely (median train NSE {card_t.loc['Train NSE (not a skill test)', 'median A']:.3f} "
+        f"to {card_t.loc['Train NSE (not a skill test)', 'median B']:.3f}), so over-fitting at these regulated "
+        f"gauges is a possible reason, but this run does not test it.")
+    n_disc, n_tt = (int(S["steps"].loc[s, "better at"].split("/")[0]) for s in ("discretizing", "travel time"))
+    R.figure(figs["split"],
+             f"Gain in test NSE against catchment area (log scale) for the two steps: (a) discretizing with the "
+             f"same 5 statics (discretized - lumped), (b) adding relative_travel_time to the discretized model (6 "
+             f"statics - 5 statics). Each point is one gauge, coloured by the better run: orange lumped "
+             f"({F['n'] - n_disc} gauges in a), light blue discretized with 5 statics ({n_disc} in a, "
+             f"{F['n'] - n_tt} in b), dark blue discretized with 6 statics ({n_tt} in b). Solid line: gain = 0; dashed "
+             f"line: median gain. Gains beyond ±{SPLIT_CLIP} are drawn at ±{SPLIT_CLIP} as triangles, with their "
+             f"value in the label; labels: gains of at least 0.15 in size. Travel time adds "
+             f"{s_gauge.loc['Mantralayam', 'gain_travel_time']:+.2f} and "
+             f"{s_gauge.loc['Bawapuram', 'gain_travel_time']:+.2f} NSE at the large gauges Mantralayam and "
+             f"Bawapuram, but costs {-s_gauge.loc['Dhond', 'gain_travel_time']:.2f} at Dhond and "
+             f"{-s_gauge.loc['Sarati', 'gain_travel_time']:.2f} at Sarati in the Bhima sub-basin.")
+
+    # 11 conclusions
+    R.h("11. Conclusions and caveats")
+    R.bullet(f"**Use the discretized model, with relative_travel_time, for large gauges and for floods.** "
+             f"It is better at every gauge above "
              f"10,000 km² and on high flows, and better overall (median NSE {F['med_b']:.3f} against "
              f"{F['med_a']:.3f}).")
+    R.bullet(f"**Do not credit the gain to discretizing alone.** With the same 5 statics, the discretized and the "
+             f"lumped model do not differ significantly (p = {s_disc['p']:.2f}); keep relative_travel_time as an "
+             f"input when discretizing.")
     R.bullet("**For small humid catchments, the lumped model is as good** and about six times faster to train.")
     R.bullet("**Low flows are a problem for both models**: they over-predict dry-season flows many times over, the "
              "discretized model more. An output that can reach zero, or a low-flow term in the loss, would be "
              "the place to start.")
-    R.bullet("**The Bhima sub-basin stays poor** under both models (NSE below 0 at five gauges). Most of it is "
-             "regulated and semi-arid, and its flows are probably shaped by dam releases and irrigation that "
-             "neither model sees.")
-    R.bullet("**Caveats.** (1) The discretized run also has relative_travel_time, so the gain is the approach plus "
-             "that input; a discretized run without it would separate the two. (2) Groups hold 4 to 14 gauges, "
+    R.bullet(f"**The Bhima sub-basin stays poor** under both models (NSE below 0 at five gauges). Most of it is "
+             f"regulated and semi-arid, and its flows are probably shaped by dam releases and irrigation that "
+             f"neither model sees. The discretized run without travel time does better there (Dhond "
+             f"{nse('Dhond', 'nse_no_rtt')}), but three of the five stay below 0.")
+    R.bullet("**Caveats.** (1) Three seeds per run: in single seeds the discretized model with travel time "
+             "beats the lumped one at 13, 9 and 11 of the 13 gauges of 10,000 km² or more, not at all of them as in "
+             "the ensemble. (2) Groups hold 4 to 14 gauges, "
              "so group results are patterns, not proof. (3) One test period (2000-2010) and one basin.")
 
     # appendix
     R.h("Appendix A. Per-gauge results")
-    R.p("Table 8 lists every gauge, from the smallest to the largest catchment.")
+    R.p("Table 9 lists every gauge, from the smallest to the largest catchment.")
     pg = g.sort_values("area_km2").reset_index()
-    pg = pg[["Gauge_ID", "name", "area_km2", "dor", "n_dams", "aridity_p_pet", "nse_A", "nse_B", "gain",
+    pg = pg[["Gauge_ID", "name", "area_km2", "dor", "n_dams", "aridity_p_pet", "nse_A", "nse_B", "gain", "nse_no_rtt",
              "fhv_nse_A", "fhv_nse_B", "flv_mae_A", "flv_mae_B"]]
     pg["name"] = pg["name"].str.replace(" (seasonal)", " (s)")
-    pg.columns = ["Gauge", "Name", "Area km²", "DOR", "Dams", "P/PET", "NSE L", "NSE D", "Gain", "High NSE L",
+    pg.columns = ["Gauge", "Name", "Area km²", "DOR", "Dams", "P/PET", "NSE L", "NSE D", "Gain", "NSE D5", "High NSE L",
                   "High NSE D", "Low MAE L", "Low MAE D"]
-    R.table(pg, "Per-gauge test scores (L: lumped, D: discretized; 3-seed ensembles). High NSE: NSE on high-flow "
+    R.table(pg, "Per-gauge test scores (L: lumped, D: discretized, D5: discretized without "
+                "relative_travel_time; 3-seed ensembles). Gain: D - L. High NSE: NSE on high-flow "
                 "days (≥ training 98th percentile); Low MAE: MAE on low-flow days (≤ training 30th percentile), "
                 "in m³/s; '-' where a gauge has no low band. DOR: degree of regulation; (s): seasonal gauge.",
             fmt={"Area km²": f0, "DOR": f2, "Dams": lambda v: f"{int(v)}", "P/PET": f2, "NSE L": f2,
-                 "NSE D": f2, "Gain": lambda v: f"{v:+.2f}", "High NSE L": f2, "High NSE D": f2,
+                 "NSE D": f2, "NSE D5": f2, "Gain": lambda v: f"{v:+.2f}", "High NSE L": f2, "High NSE D": f2,
                  "Low MAE L": lambda v: f"{v:.1f}", "Low MAE D": lambda v: f"{v:.1f}"}, font=7)
 
     R.h("Appendix B. Methods and files")
     R.bullet("Scores: NSE, MAE (m³/s) and PBIAS (%) of the mean of the 3 seeds' predictions on the observed test "
              "days. Paired comparison and the bootstrap confidence interval of the median gain: "
              "model.compare_runs.")
+    R.bullet("The third run (Section 10, NSE D5 in Table 9): phase3/regional-lstm-statics-discretized-no-rtt.")
     R.bullet("Flow bands: percentiles of each gauge's observed training flows after the 365-day warm-up; they "
              "reproduce the runs' FHV and FLV scores exactly.")
     R.bullet("Degree of regulation = total reservoir storage upstream (million m³) / (mean flow in mm/day × area × "

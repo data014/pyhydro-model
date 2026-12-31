@@ -58,7 +58,7 @@ description, never a model input.
 | `basin_id`, `basin_name` | CWC `bacode` and basin name from data_ingestion |
 | `pfaf_code` | `<parent>-<Pfafstetter code>`; the parent is the terminal outlet or gauge whose incremental area the mini lies in |
 | `terminal_mini_id` | the mini at the end of its downstream chain (the basin or delta outlet) |
-| `gauge_station_code` | the station at this mini's outlet, if there is one |
+| `gauge_station_code` | the station at this mini's outlet, if there is one; several codes joined with `;` when gauges share the outlet |
 
 | Column (gauge rows) | Meaning |
 |---|---|
@@ -322,6 +322,7 @@ CWC coordinates are rounded and are sometimes kilometres off the river, so a gau
   area off by more than 20 %), typically a snap onto the wrong branch just above a confluence.
 - **Fix.** Write the correct coordinates in `configs/gauge_overrides.csv` (`station_code, lon, lat, note`) and run
   again.
+- **Reliability class.** A / B / C for every gauge, for choosing the modelling set: docs/gauge_selection/reliability.md.
 - **Reference.** `camels_iou` and `camels_area_km2` compare the watershed with the CAMELS-IND catchment of a station
   within 2 km, when there is one.
 

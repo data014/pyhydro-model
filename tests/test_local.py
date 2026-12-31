@@ -63,6 +63,22 @@ def test_select_overwrites_previous_selection(tmp_path):
     assert on_disk["station_code"].tolist() == ["0001"]
 
 
+def test_select_only_reliable_gauges(tmp_path):
+    run_cfg = _basin(tmp_path, {"0001": ("ok", 10), "0002": ("ok", 10), "0003": ("ok", 10), "0004": ("no_snap", 10)})
+    path = tmp_path / "reliability.csv"
+    pd.DataFrame({"station_code": ["0001", "0002", "0003"], "class": ["A", "B", "C"]}).to_csv(path, index=False)
+    assert len(select_gauges(run_cfg)) == 3                                 # off by default
+    for classes, expected in ((("A",), ["0001"]), (("A", "B"), ["0001", "0002"])):
+        cfg = LocalRunConfig(basin="99", outputs_dir=tmp_path, models=("LLSTM",), reliability_file=path,
+                             reliability_classes=classes, **WINDOW)
+        assert select_gauges(cfg)["station_code"].tolist() == expected
+    pd.DataFrame({"station_code": ["0001"], "class": ["A"]}).to_csv(path, index=False)
+    with pytest.raises(AssertionError, match="0002"):                       # an outdated list is an error
+        select_gauges(cfg)
+    _, cfg = parse_args(["--basin", "99", "--reliability-file", str(path), "--reliability-classes", "A", "B"])
+    assert cfg.reliability_file == path and cfg.reliability_classes == ("A", "B")
+
+
 def test_best_epoch_first_highest_train_nse():
     history = pd.DataFrame({"epoch": [1, 2, 3, 4], "train_nse": [0.1, 0.7, 0.7, 0.5]})
     assert best_epoch(history) == 2

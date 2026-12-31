@@ -53,7 +53,8 @@ NEIGHBOURS = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 
 AREA_RTOL = 1e-3
 WALL_M = 10_000.0  # added to internal-edge cells before the fill
 ID_COLS = ["mini_id", "down_mini_id", "terminal_mini_id", "pfaf_code", "gauge_station_code", "station_code",
-           "outlet_mini_id", "upstream_mini_ids", "upstream_gauges", "basin_id", "camels_gauge_id"]
+           "outlet_mini_id", "upstream_mini_ids", "upstream_gauges", "shared_outlet_with",
+           "enclosed_by", "basin_id", "camels_gauge_id"]
 
 
 # ------------------------------------------------------------------------------- the parts
@@ -229,7 +230,7 @@ def refine_parts(cfg, binp, cwc: gpd.GeoDataFrame, basin_ll, basin_poly, crs, wo
                                   f"they drain to at {res:g} m" + (f"; merged into their downstream part: {gone}"
                                                                    if gone else ""))
     parts = tile(present, [names[k] for k in present], [polys.loc[k, "geometry"] for k in present], basin_poly,
-                 crs, cfg.partition.min_unit_area_km2, gate, "parts")
+                 crs, cfg.parts.min_fragment_km2, gate, "parts")
     path.unlink(missing_ok=True)
     edges = {e: u for e, u in edges.items() if e[0] in parts.index and e[1] in parts.index}
     if manual:
@@ -282,7 +283,7 @@ class Basin:
         self.links: list[Link] = []
         self.link_from: dict[int, Link] = {}
         self.polys: dict[int, object] = {}
-        self.gauge_of: dict[int, str] = {}
+        self.gauge_of: dict[int, list[str]] = {}  # mini -> the gauges at its outlet
         self.dams: dict[int, pd.DataFrame] = {}
         self.station_part: dict[str, int] = {}
         self.cached: set[int] = set()
@@ -605,8 +606,8 @@ class Part:
         from .run import describe, gauge_outlets, gauge_record
 
         B, off = self.B, self.unit_offset
-        for u, code in gauge_of_unit.items():
-            B.gauge_of[int(u) + off] = code
+        for u, codes in gauge_of_unit.items():
+            B.gauge_of[int(u) + off] = codes
         if cross_rows.empty:
             return {}
         g_g = gc["gate"]
@@ -631,7 +632,7 @@ class Part:
             outlets = gauge_outlets(area, r, ws, to_ll, elev, dist)
             groups = describe(attributes.ReplayZone(records, n_cells), a, outlets, dams, static)
             del a
-            up_g = sorted(B.gauge_of[g] for g in mem if g in B.gauge_of and B.gauge_of[g] != code)
+            up_g = sorted(c for g in mem if g != gid for c in B.gauge_of.get(g, []))
             gauge_record(gc, r, groups, area, len(mem), ws, B.units[gid]["mini_id"],
                          [B.units[g]["mini_id"] for g in mem], up_g, forc[i + 1], out)
             done[code] = (ws, forc[i + 1])
@@ -643,7 +644,7 @@ class Part:
 # ---------------------------------------------------------------------------- the run
 def _stations(B: Basin, gate: Gate) -> None:
     """Each station to the part holding it; WARN when it sits near an internal part edge."""
-    st = gauges.load_stations(B.binp, B.cfg.gauge_overrides, B.cfg.extra_stations, B.cfg.gauge_qa)
+    st = gauges.load_stations(B.binp, B.cfg.gauge_overrides, B.cfg.extra_stations)
     pts = gpd.GeoSeries(gpd.points_from_xy(st["lon"].astype(float), st["lat"].astype(float)), crs=4326).to_crs(B.crs)
     radius = B.cfg.snapping.radius_max_m
     for code, p in zip(st["station_code"], pts.values):
@@ -682,7 +683,7 @@ def run_parts(cfg, basin_id: str, save_rasters: bool = False) -> Path:
         crs = working_crs(basin_ll, cfg.grid.crs)
         basin_poly = gpd.GeoSeries([basin_ll], crs=4326).to_crs(crs).iloc[0]
         assert cfg.parts.shapefile is not None, "parts.shapefile is not set in the config"
-        cwc = load_parts(cfg.parts.shapefile, binp.basin_id, basin_poly, crs, cfg.partition.min_unit_area_km2, g_p)
+        cwc = load_parts(cfg.parts.shapefile, binp.basin_id, basin_poly, crs, cfg.parts.min_fragment_km2, g_p)
         parts, order, edges, outlet_pts = refine_parts(cfg, binp, cwc, basin_ll, basin_poly, crs, work, g_p)
         g_p.raise_on_fail()
         B = Basin(cfg, binp, parts, order, edges, crs, work, tuple(poly_ll.total_bounds), outlet_pts)
@@ -751,6 +752,8 @@ def _read(path: Path) -> pd.DataFrame | None:
 def merge(B: Basin, paths: BasinPaths, basin_poly, gate: Gate, save_rasters: bool) -> None:
     """The per-part outputs as one basin: the global down links, terminal minis, upstream areas and
     distances to the basin outlet replace the per-part ones."""
+    from .run import flag_enclosed
+
     binp, cfg = B.binp, B.cfg
     down = {g: u["down"] for g, u in B.units.items()}
     for lk in B.links:
@@ -805,14 +808,17 @@ def merge(B: Basin, paths: BasinPaths, basin_poly, gate: Gate, save_rasters: boo
     # gauges: every station of the basin's list, those in no part are outside the basin
     gtabs = [d for d in (_read(p / "gauges" / "gauges.csv") for p in dirs) if d is not None]
     table_g = pd.concat(gtabs, ignore_index=True)
-    st = gauges.load_stations(binp, cfg.gauge_overrides, cfg.extra_stations, cfg.gauge_qa)
+    st = gauges.load_stations(binp, cfg.gauge_overrides, cfg.extra_stations)
     rest = st[~st["station_code"].isin(table_g["station_code"])]
     if len(rest):
-        out = rest[[c for c in ("station_code", "name", "river", "lon", "lat", "overridden", "override_note")
+        out = rest[[c for c in ("station_code", "name", "river", "lon", "lat", "overridden", "override_note",
+                                "confirmed")
                     if c in rest.columns]].assign(status="outside_basin")
         table_g = pd.concat([table_g, out], ignore_index=True)
     order = {c: i for i, c in enumerate(st["station_code"])}
     table_g = table_g.sort_values("station_code", key=lambda s: s.map(order)).reset_index(drop=True)
+    table_g = gauges.add_local_area(table_g)
+    enclosed, table_g = flag_enclosed(pd.Series({mid[g]: B.polys[g] for g in gids}), table_g, gate)
     io.write_csv(table_g, gdir / "gauges.csv")
     gauge_add = {r.station_code: add_km.get(r.outlet_mini_id, 0.0) for r in table_g.itertuples(index=False)
                  if r.status == "ok"}
@@ -848,6 +854,10 @@ def merge(B: Basin, paths: BasinPaths, basin_poly, gate: Gate, save_rasters: boo
         f = fix.loc[g["mini_id"]]
         for col in ("down_mini_id", "terminal_mini_id", "uparea_km2"):
             g[col] = f[col].to_numpy()
+    layers["mini_catchments"]["enclosed_by"] = [enclosed.get(m, "") for m in layers["mini_catchments"]["mini_id"]]
+    for col in ("local_area_km2", "enclosed_by"):
+        if len(layers["gauges"]) and col in table_g.columns:
+            layers["gauges"][col] = layers["gauges"]["station_code"].map(table_g.set_index("station_code")[col])
     layers["boundary"] = gpd.GeoDataFrame({"basin_id": [binp.basin_id], "basin_name": [binp.basin_name]},
                                           geometry=[basin_poly], crs=B.crs)
     layers["parts"] = gpd.GeoDataFrame({"part": list(B.parts.index), "name": B.parts["name"].tolist()},

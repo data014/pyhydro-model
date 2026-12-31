@@ -10,6 +10,9 @@ from collections.abc import Iterable
 
 import numpy as np
 import pandas as pd
+import shapely
+
+ENCLOSED_FRAC = 0.9  # a unit sharing more of its border than this with one neighbour is "enclosed"
 
 
 def edges(units: pd.DataFrame, id_col: str = "unit_id", down_col: str = "down_id"):
@@ -125,3 +128,19 @@ def check_graph(units: pd.DataFrame, gate, uparea_at_outlet: Iterable[float] | N
         rel = np.abs(full / acc - 1)
         gate.check("graph_area_matches_d8_accumulation", rel.max() <= rel_tol,
                    f"max relative difference {rel.max():.2e} (tolerance {rel_tol:g})")
+
+
+def enclosed_by(polys: pd.Series, frac: float = ENCLOSED_FRAC) -> dict:
+    """{unit: neighbour} of the units that share more than `frac` of their border with that one neighbour: an
+    "island" in it. `polys`: unit -> polygon, all cut from one grid, so that shared borders coincide."""
+    border = shapely.boundary(polys.to_numpy())
+    length = shapely.length(border)
+    a, b = shapely.STRtree(border).query(border, predicate="intersects")
+    a, b = a[a < b], b[a < b]
+    shared = shapely.length(shapely.intersection(border[a], border[b]))
+    ids = polys.index.to_numpy()
+    out = {}
+    for i, j in ((a, b), (b, a)):
+        hit = shared > frac * length[i]
+        out.update(zip(ids[i[hit]].tolist(), ids[j[hit]].tolist()))
+    return out

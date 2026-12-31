@@ -400,7 +400,7 @@ def fig_climate(per_gauge):
 
 def fig_split(per_gauge, detail):
     """NSE gain against catchment area, for each of the two steps of split_gain."""
-    panels = [("discretizing", "(a) Discretizing, same 5 statics\n(discretized - lumped)", COLOR["B"], COLOR["A"],
+    panels = [("discretizing", "(a) Discretizing, same 5 statics\n(discretized - lumped)", COLOR_NO_RTT, COLOR["A"],
                ("discretized better", "lumped better")),
               ("travel time", "(b) Adding relative_travel_time\n(discretized, 6 statics - 5 statics)", COLOR["B"],
                COLOR_NO_RTT, ("with it better", "without it better"))]
@@ -491,6 +491,7 @@ def analyse():
     no_rtt = load_run(run_config(find("3", NO_RTT_RUN)).run_dir)
     assert no_rtt[0].index.sort_values().equals(ens_a.index.sort_values()), "different gauges"
     split, split_detail, split_medians = split_gain(runs, no_rtt)
+    per_gauge["nse_no_rtt"] = no_rtt[0]["test_nse_ens"]
     for step, col in (("discretizing", "gain_discretizing"), ("travel time", "gain_travel_time")):
         per_gauge[col] = split_detail[step][1]
 

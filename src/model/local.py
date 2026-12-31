@@ -82,6 +82,10 @@ class LocalRunConfig:
     basin: str = "04"                                   # CWC basin id: outputs/<basin>_<name>/
     # --- phase 1: gauge selection over `availability_period` = record_dates (start_date .. later period end) ---
     availability_threshold: float = 0.80                # keep a gauge if observed days / days > this
+    # only gauges of these classes in this list (pyhydro.reliability: A reliable, B unverified, C unreliable);
+    # None = every "ok" gauge
+    reliability_file: Path = None
+    reliability_classes: tuple = ("A",)
     # --- phase 2: training. The periods may come in any order (test before train too); the record loaded runs
     # from start_date to the later period end, and its first seq_length - 1 days only feed the inputs ---
     start_date: str = None                              # first forcing day loaded; None = the earlier period start
@@ -115,6 +119,10 @@ class LocalRunConfig:
         self.basin = str(self.basin).zfill(2)
         self.outputs_dir = Path(self.outputs_dir)
         self.seeds, self.models, self.gauges = tuple(self.seeds), tuple(self.models), tuple(self.gauges)
+        self.reliability_file = Path(self.reliability_file) if self.reliability_file else None
+        self.reliability_classes = tuple(self.reliability_classes)
+        assert self.reliability_classes and set(self.reliability_classes) <= set("ABC"), \
+            f"reliability_classes must be among A, B, C, got {self.reliability_classes}"
         assert self.gpu_reserve_gb >= 0 and self.ram_reserve_gb >= 0, "memory reserves must be >= 0 GB"
         assert 0 < self.availability_threshold < 1, "availability_threshold is a fraction, e.g. 0.8"
         assert self.epochs >= 1, "epochs must be >= 1"
@@ -202,9 +210,23 @@ def gauge_availability(basin_dir, period) -> pd.DataFrame:
 
 
 def select_gauges(run_cfg: LocalRunConfig) -> pd.DataFrame:
-    """Phase 1: gauges with status "ok" and availability > threshold -> run_dir/selected_gauges.csv."""
+    """Phase 1: gauges with status "ok" and availability > threshold, and with `reliability_file` only those of
+    `reliability_classes` -> run_dir/selected_gauges.csv."""
     table = gauge_availability(run_cfg.basin_dir, run_cfg.availability_period)
     keep = (table["status"] == "ok") & (table["availability"] > run_cfg.availability_threshold)
+    reliability = {}
+    if run_cfg.reliability_file is not None:
+        listed = pd.read_csv(run_cfg.reliability_file, dtype={"station_code": str}).set_index("station_code")["class"]
+        missing = table.loc[keep & ~table["station_code"].isin(listed.index), "station_code"].tolist()
+        assert not missing, f"not in {run_cfg.reliability_file}: {missing}; rebuild it (python -m pyhydro.reliability)"
+        table["reliability"] = table["station_code"].map(listed)
+        reliable = table["reliability"].isin(run_cfg.reliability_classes)
+        dropped = table.loc[keep & ~reliable, "station_code"].tolist()
+        keep &= reliable
+        reliability = {"reliability_file": str(run_cfg.reliability_file),
+                       "reliability_classes": list(run_cfg.reliability_classes), "dropped_by_reliability": dropped}
+        print(f"basin {run_cfg.basin_dir.name}: {len(dropped)} gauges dropped, not in class "
+              f"{'/'.join(run_cfg.reliability_classes)}")
     selected = (table[keep].drop(columns="status").sort_values("station_code").reset_index(drop=True))
     selected["availability_pct"] = (100 * selected.pop("availability")).round(2)
 
@@ -214,7 +236,7 @@ def select_gauges(run_cfg: LocalRunConfig) -> pd.DataFrame:
                {"basin": run_cfg.basin, "availability_threshold": run_cfg.availability_threshold,
                 "availability_period": run_cfg.availability_period, "n_gauges": len(table),
                 "n_days": int(table["n_days"].iloc[0]) if len(table) else 0,
-                "n_selected": len(selected), "selected": selected["station_code"].tolist()})
+                "n_selected": len(selected), "selected": selected["station_code"].tolist(), **reliability})
     print(f"basin {run_cfg.basin_dir.name}: {len(selected)} of {len(table)} gauges observed on more than "
           f"{100 * run_cfg.availability_threshold:g}% of {run_cfg.availability_period[0]} .. "
           f"{run_cfg.availability_period[1]} -> {run_cfg.run_dir / SELECTED_FILE}")
@@ -469,6 +491,11 @@ def parse_args(argv=None, defaults: LocalRunConfig = None) -> tuple[str, LocalRu
     p.add_argument("--threshold", type=float, default=d.availability_threshold,
                    help="keep gauges observed on more than this fraction of the days from --start-date to the "
                         "later of --train-end / --test-end (default %(default)s)")
+    p.add_argument("--reliability-file", type=Path, default=d.reliability_file,
+                   help="keep only gauges of --reliability-classes in this list, e.g. configs/gauge_reliability.csv "
+                        "(default: every ok gauge)")
+    p.add_argument("--reliability-classes", nargs="+", choices=list("ABC"), default=list(d.reliability_classes),
+                   help="A reliable, B unverified, C unreliable (default %(default)s)")
     p.add_argument("--start-date", default=d.start_date,
                    help="first forcing day loaded and first day of the availability window "
                         "(default: the earlier of --train-start / --test-start)")
@@ -514,6 +541,7 @@ def parse_args(argv=None, defaults: LocalRunConfig = None) -> tuple[str, LocalRu
     a = p.parse_args(argv)
     run_cfg = LocalRunConfig(
         basin=a.basin, availability_threshold=a.threshold, start_date=a.start_date,
+        reliability_file=a.reliability_file, reliability_classes=tuple(a.reliability_classes),
         train_period=(a.train_start, a.train_end), test_period=(a.test_start, a.test_end),
         epochs=a.epochs, seeds=tuple(a.seeds), models=tuple(a.models), outputs_dir=a.outputs_dir,
         run_tag=a.run_tag, batch_size=a.batch_size, seq_length=a.seq_length, hidden_size=a.hidden_size,

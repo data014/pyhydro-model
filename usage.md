@@ -36,7 +36,7 @@ is ingested.
 | Command | When to use it |
 |---|---|
 | `pyhydro check configs/pyhydro.yaml --basin 11` | First, for every new basin or after re-ingesting. Takes seconds and lists every input problem. |
-| `pyhydro run configs/pyhydro.yaml --basin 11` | The normal run. It builds everything in `outputs/11_sabarmati/`. |
+| `pyhydro run configs/pyhydro.yaml --basin 11` | The normal run. It builds everything in `outputs_min50/11_sabarmati/` (`output.dir`). |
 | `pyhydro run configs/pyhydro.yaml --basin 11 --save-rasters` | Only when you want to inspect the 30 m grids (DEM, LULC, D8, upstream area, mini-catchment raster) in QGIS. This needs a lot of disk space. |
 | add `-v` before the command (`pyhydro -v run ...`) | To debug a run; it prints DEBUG logs. |
 
@@ -66,7 +66,7 @@ definitions are in [docs/attributes.md](docs/attributes.md), and the delineation
 | A gauge is `suspect`, or its runoff ratio is far above 1 | The gauge snapped onto a tributary. Put corrected `lon, lat` in `configs/gauge_overrides.csv` and run again. |
 | `land.year ...: no lulc/esa_worldcover_10m_<year>.tif` | Ingest ESA LULC for that basin (step 1), or change `land.year` in the config. |
 | `glhymps` or `grand_dams` WARN | Put `GLHYMPS\` or `GRanD_Version_1_1\` back at the data_ingestion root. Until then `geol.csv` holds ids only, or no dams are counted. |
-| Out of memory | Close other programs. A basin that doesn't fit at 30 m can run part by part: add its id to `parts.basins` (CWC sub-basins, docs/delineation.md section 7). 03 Godavari and 2A Ganga are already listed. |
+| Out of memory | Close other programs. A basin that doesn't fit at 30 m can run part by part: add its id to `parts.basins` (CWC sub-basins, docs/delineation.md section 7). 03 Godavari, 04 Krishna, 18 and 2A Ganga are already listed. |
 
 ## 5. Settings you may change (`configs/pyhydro.yaml`)
 
@@ -75,7 +75,11 @@ definitions are in [docs/attributes.md](docs/attributes.md), and the delineation
 | `partition.pfafstetter.depth_mode`, `depth` | Fixed Pfafstetter level per gauge area. Level 1 gives at most 9 units, and a higher level gives more, smaller units. | You sweep the unit size |
 | `depth_mode: adaptive` + `target_unit_area_km2` | Picks the level whose mean unit area is nearest the target | You want roughly equal-sized units |
 | `partition.method: reach` | One unit per stream reach instead of Pfafstetter | You compare discretizations |
-| `partition.min_unit_area_km2` | Merges smaller units downstream | Units come out too small |
+| `partition.min_unit_area_km2` | Merges smaller units downstream (50 km²). A gauge outlet is always kept | Units come out too small |
+| `partition.min_outlet_area_km2` | Final outlets draining less get no unit. Default: same as `min_unit_area_km2` | You need small coastal rivers (for example 15) |
+| `snapping.share_outlet_m`, `share_outlet_area_frac` | Gauges on one stream this close, with upstream areas this similar, share one outlet (1500 m, 0.01) | You want separate minis: 0 m shares only the same cell |
+| `snapping.min_gauge_area_km2` | A gauge draining less gets no mini until `gauge_overrides.csv` says `confirmed = yes` (50 km²; 0 = off) | You trust small gauges as they are |
+| `parts.min_fragment_km2` | Detached sub-basin pieces below this go to the neighbour (15 km²) | Rarely; it moves sub-basin borders |
 | `streams.threshold_km2` | Upstream area that starts a stream | You want a denser or sparser network |
 | `period.start`, `period.end` | Forcing and streamflow dates | You need a different time window |
 | `land.year` | ESA WorldCover year | A second year (2020) is ingested |

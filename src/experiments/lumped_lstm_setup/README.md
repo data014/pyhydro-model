@@ -34,12 +34,15 @@ Train 1985-06-01 .. 2000-05-31, test 2000-06-01 .. 2010-05-31 (29 gauges: `011-L
 
 Each with and without statics. Chosen: Kratzert init, exp output, A45, with statics (`kratzert_exp_A45_statics`).
 
-## Phase 3: the chosen setup, discretized (1 run)
+## Phase 3: the chosen setup, discretized (2 runs)
 The phase-2 setup on the discretized approach (one node per mini-catchment, summed at the gauge;
 `model.regional_dlstm`), same period and 29 gauges: `regional-lstm-statics-discretized`. Its statics add
 `relative_travel_time` (6 in all): it varies between mini-catchments, while it is 0 for a whole watershed. GPU limits
 as the earlier discretized run: at most 15 GB, 1 GB kept free. The lumped partner is phase 2's
-`kratzert_exp_A45_statics`, reused (same settings), not retrained; `compare --phase 3` pairs the two.
+`kratzert_exp_A45_statics`, reused (same settings), not retrained; `compare --phase 3` pairs them.
+
+`regional-lstm-statics-discretized-no-rtt` is the same run without `relative_travel_time` (the lumped run's 5 statics).
+It splits the gain into discretizing and travel time; see section 10 of `docs/lumped_vs_discretized/`.
 
 ## Phase 4: the chosen setup on local models (3 runs)
 One model per gauge, phase-2 period, 29 gauges, A45, no outlier removal. Loss: per-gauge NSE (for a single gauge NSE*

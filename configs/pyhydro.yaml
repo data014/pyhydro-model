@@ -2,8 +2,8 @@
 # Every input comes from the data_ingestion repo (`ingestion`); the basin is chosen on the command line.
 #
 #   pyhydro check configs/pyhydro.yaml --basin 06                  # check the basin's inputs
-#   pyhydro run   configs/pyhydro.yaml --basin 06                  # everything -> outputs/06_subernarekha/
-#   pyhydro run   configs/pyhydro.yaml --basin 06 --save-rasters   # also keep outputs/06_subernarekha/rasters/
+#   pyhydro run   configs/pyhydro.yaml --basin 06                  # everything -> outputs_min50/06_subernarekha/
+#   pyhydro run   configs/pyhydro.yaml --basin 06 --save-rasters   # also keep outputs_min50/06_subernarekha/rasters/
 #
 # Relative paths resolve against `root`, which is relative to this file.
 
@@ -24,14 +24,8 @@ period:                              # forcing / streamflow series
   end: "2025-12-31"
 
 data_split: configs/data_split.json  # gauge clim/hydro attributes use the gauge's training years (keyed by station_code)
-gauge_overrides: configs/gauge_overrides.csv   # hand-checked coordinates: station_code, lon, lat, note
+gauge_overrides: configs/gauge_overrides.csv   # hand-checked: station_code, lon, lat, note, confirmed
 runoff_ratio_max: 1.5                # a gauge above this observed runoff ratio is flagged `suspect`
-
-gauge_qa:                            # pipeline: data_ingestion -> gauge_qa -> pyhydro
-  required: true                     # each basin needs <ingestion>/data/basins/<slug>/gauge_qa/decisions.csv
-                                     # (keep / move / drop per gauge), newer than its stations.csv:
-                                     #   cd ../data_ingestion && python -m gauge_qa --basins <id>
-                                     # applied before gauge_overrides (which still wins for a station it lists)
 
 conditioning:
   fill_max_depth: -1                 # -1 = unlimited
@@ -41,9 +35,8 @@ streams:
 
 partition:
   method: pfafstetter                # pfafstetter | reach
-  # min_unit_area_km2: 15.0 # krishna-minis=614; IMD rain cell=715km2
-  # min_unit_area_km2: 100.0 # krishna-minis=450
-  min_unit_area_km2: 300.0 # krishna-minis=300
+  min_unit_area_km2: 50.0            # Krishna minis: 15 -> 614, 50 -> ~510, 100 -> 450, 300 -> 300; IMD rain cell = 715 km2
+                                     # final outlets use the same limit; to keep small coastal rivers: min_outlet_area_km2: 15
   pfafstetter:
     depth_mode: fixed                # fixed = always `depth`; adaptive = depth in [depth_min, depth_max] nearest target_unit_area_km2
     depth: 1                         # level 1: at most 9 units per parent (4 tributaries + 5 interbasins)
@@ -52,16 +45,20 @@ snapping:
   radius_m: 1500
   radius_max_m: 3000
   mainstem_uparea_frac: 0.5
+  share_outlet_m: 1500               # gauges on one stream this close, with upstream areas within share_outlet_area_frac,
+  share_outlet_area_frac: 0.01       # share one outlet (always when they snap to the same cell)
+  min_gauge_area_km2: 50             # a gauge draining less gets no mini (status unconfirmed_small) until its row in
+                                     # gauge_overrides says confirmed = yes; 0 = off
 
 streamflow:
   qc_max_mm_per_day: 500
 
 output:
-  dir: outputs_min300
+  dir: outputs_min50                 # outputs/ (15 km2) is kept: the trained models use it
 
 parts:                               # basins too large for RAM at 30 m: delineated sub-basin by sub-basin (parts.py)
   shapefile: ../data_ingestion/subbasin_cwc_shp/CWCSUBBASIN.shp   # CWC sub-basins (Basin_Code, Sub_Basin)
-  basins: ["03", "2A"]               # every other basin runs whole
+  basins: ["03", "04", "18", "2A"]   # every other basin runs whole
   dag_resolution_m: 90               # whole-basin D8 that moves the part edges onto the DEM divides and orders them
   dag_min_uparea_km2: 50             # a river crossing a CWC edge with this much area is a part outlet
 

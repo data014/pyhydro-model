@@ -36,7 +36,7 @@ This is a quick reference for every column pyhydro writes, grouped like CAMELS-I
 | `basin_id`, `basin_name` | data_ingestion | CWC basin code and name | groups units by basin |
 | `pfaf_code` | Pfafstetter coding | `<parent>-<code>`, where the parent is the gauge or outlet whose area the mini lies in | places the mini in the river hierarchy |
 | `terminal_mini_id` | flow graph | last mini of the downstream chain | which outlet the mini drains to |
-| `gauge_station_code` | snapping | gauge sitting at this mini's outlet, if any | marks minis with observations |
+| `gauge_station_code` | snapping | gauge sitting at this mini's outlet, if any (several joined with `;` when they share it) | marks minis with observations |
 | `gauge_name`, `river`, `outlet_mini_id` | `stations.csv`, snapping | as given; the mini whose outlet is the gauge | links a gauge to its minis |
 
 ## topo: size, shape, terrain, network
@@ -191,9 +191,14 @@ sentinel (−999, −9999), negative, or larger than 500 mm/day over the watersh
 | Column | How | Why it matters |
 |---|---|---|
 | `lon`, `lat`, `overridden`, `override_note` | CWC coordinates, or the corrected ones from `configs/gauge_overrides.csv` | where the search for the river started |
-| `status` | `ok`, `outside_basin` or `not_snapped` | Only `ok` gauges get attributes |
+| `status` | `ok`, `unconfirmed_small` (catchment below 50 km², position not confirmed), `outside_basin` or `not_snapped` | Only `ok` gauges get a mini and attributes |
+| `confirmed` | `confirmed = yes` in `configs/gauge_overrides.csv` | Lets a small catchment through |
+| `dem_uparea_km2`, `mainstem_uparea_km2` | upstream area of the chosen cell; largest within reach | A much larger river nearby means the gauge may belong there |
+| `enclosed_by` | the mini that surrounds more than 90 % of the gauge's own mini | Often a gauge on a wrong side stream |
 | `snapped_lon`, `snapped_lat`, `snap_dist_m` | the chosen river cell, and its distance from the reported point | A large distance means the coordinates are doubtful |
+| `shared_outlet_with` | other gauges at the same outlet, joined with `;` | Same watershed and inputs: keep them in one train/test group |
 | `area_km2`, `n_minis`, `upstream_mini_ids` | the watershed as a list of minis | builds the gauge from its minis |
+| `local_area_km2` | `area_km2` minus the next gauges upstream (gauges at one outlet count once) | Some reports give this area instead of the full one |
 | `upstream_gauges` | gauges nested inside | nested gauges for spatial tests |
 | `n_obs_days`, `n_flagged_days` | days with data; days removed by QC | record quality |
 | `runoff_ratio`, `suspect` | as in `hydro`; suspect when the ratio is > 1.5 or most days are implausible | The watershed is probably wrong, so fix the coordinates |

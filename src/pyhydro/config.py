@@ -62,6 +62,10 @@ class SnappingConfig(_Section):
     radius_max_m: float = 3000.0
     min_uparea_km2: float | None = None  # None = streams.threshold_km2
     mainstem_uparea_frac: float = 0.5
+    share_outlet_m: float = 1500.0  # two gauges on one stream this close (snapped cells) and with upstream areas
+    share_outlet_area_frac: float = 0.01  # this close share one outlet; 0 m = only when they snap to the same cell
+    min_gauge_area_km2: float = 50.0  # a gauge draining less is `unconfirmed_small`: no mini-catchment until its
+    #                                   position is confirmed in gauge_overrides (0 = off)
     max_pct_missing: float = 100.0  # record-quality gates of snapping.snap_gauges (pass-through)
     min_record_years: float = 0.0
 
@@ -83,7 +87,8 @@ class ReachConfig(_Section):
 class PartitionConfig(_Section):
     method: Literal["pfafstetter", "reach"] = "pfafstetter"
     min_stream_uparea_km2: float | None = None  # None = streams.threshold_km2
-    min_unit_area_km2: float = 15.0
+    min_unit_area_km2: float = 50.0  # smaller units are merged downstream (a gauge outlet is always kept)
+    min_outlet_area_km2: float | None = None  # a final outlet draining less gets no unit; None = min_unit_area_km2
     merge_undersized: bool = True
     merge_max_passes: int = 10
     pfafstetter: PfafstetterConfig = Field(default_factory=PfafstetterConfig)
@@ -110,14 +115,6 @@ class ExtraStationsConfig(_Section):
     basins: list[str] = Field(default_factory=list)
 
 
-class GaugeQAConfig(_Section):
-    """Decisions of the gauge QA stage that runs between data_ingestion and pyhydro
-    (`python -m gauge_qa` in data_ingestion): <ingestion>/data/basins/<slug>/gauge_qa/decisions.csv,
-    one row per gauge with action keep | move (to lon, lat) | drop. Applied before gauge_overrides."""
-
-    required: bool = True  # stop if a basin has no decisions.csv, or it is older than its stations.csv
-
-
 class PartsConfig(_Section):
     """Basins too large for memory at the grid resolution are delineated part by part (parts.py):
     one CWC sub-basin at a time, upstream first, the flow of every upstream part passed on as inflow."""
@@ -128,6 +125,7 @@ class PartsConfig(_Section):
     #                                                            (only if the automatic order finds a cycle)
     dag_resolution_m: float = 90.0  # whole-basin D8 that draws the part edges on the divides and orders them
     dag_min_uparea_km2: float = 50.0  # a river crossing a CWC edge with at least this area is a part outlet
+    min_fragment_km2: float = 15.0  # a detached sub-basin fragment smaller than this goes to its neighbour
     max_unrouted_frac: float = 0.005  # FAIL if part outflow that cannot be routed exceeds this share of the basin
 
 
@@ -138,8 +136,7 @@ class RunConfig(_Section):
     land: LandConfig = Field(default_factory=LandConfig)
     period: PeriodConfig = Field(default_factory=PeriodConfig)
     river_network: Path | None = None  # optional line layer that anchors the gauge snap
-    gauge_qa: GaugeQAConfig = Field(default_factory=GaugeQAConfig)  # keep / move / drop per gauge
-    gauge_overrides: Path | None = Path("configs/gauge_overrides.csv")  # station_code, lon, lat, note (optional file)
+    gauge_overrides: Path | None = Path("configs/gauge_overrides.csv")  # station_code,lon,lat,note[,confirmed]
     runoff_ratio_max: float = 1.5  # a gauge above this observed runoff ratio is flagged `suspect`
     data_split: Path | None = None  # {station_code: {train, val, test}}; clim/hydro use training years
     conditioning: ConditioningConfig = Field(default_factory=ConditioningConfig)
@@ -158,6 +155,11 @@ class RunConfig(_Section):
     @property
     def partition_min_stream_km2(self) -> float:
         return self.partition.min_stream_uparea_km2 or self.streams.threshold_km2
+
+    @property
+    def partition_min_outlet_km2(self) -> float:
+        p = self.partition
+        return p.min_unit_area_km2 if p.min_outlet_area_km2 is None else p.min_outlet_area_km2
 
     def resolve_paths(self, base: Path) -> RunConfig:
         root = (base / self.root).resolve()

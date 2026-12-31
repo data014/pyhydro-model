@@ -38,7 +38,7 @@ venv_pyhydro\Scripts\activate
 
 ```bash
 pyhydro check configs/pyhydro.yaml --basin 06                  # check the inputs of basin 06 (Subernarekha)
-pyhydro run   configs/pyhydro.yaml --basin 06                  # build everything -> outputs/06_subernarekha/
+pyhydro run   configs/pyhydro.yaml --basin 06                  # build everything -> outputs_min50/06_subernarekha/
 pyhydro run   configs/pyhydro.yaml --basin 06 --save-rasters   # also keep the 30 m rasters (large)
 ```
 
@@ -50,7 +50,7 @@ needs ≈ 40 GB. Everything else is set in `configs/pyhydro.yaml`.
 ## What you get
 
 ```
-outputs/06_subernarekha/
+outputs_min50/06_subernarekha/
   attributes/            name, topo, clim, land, soil, geol, anth (.csv)   one row per mini-catchment (mini_id)
   forcings/              0600001.csv, 0600002.csv, ...                    daily rain, tmax, tmin, tavg, pet per mini
   gauges/
@@ -85,7 +85,7 @@ How each column compares with CAMELS-IND (same, similar, different, or only in o
 ```python
 import pandas as pd
 
-d = "outputs/06_subernarekha"
+d = "outputs_min50/06_subernarekha"
 ids = {"mini_id": str, "station_code": str, "outlet_mini_id": str, "upstream_mini_ids": str}  # keep leading zeros
 
 topo = pd.read_csv(f"{d}/attributes/topo.csv", dtype=ids).set_index("mini_id")     # one row per mini-catchment

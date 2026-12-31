@@ -62,33 +62,49 @@ The cell-exact zonal statistics need one grid, so the basin step warps all of th
 ## 3. Basin step
 
 1. **Mask.** Cells outside the basin polygon are set to nodata, which puts the basin divides on the CWC boundary.
+   A catchment that reaches beyond that boundary loses the outside part (Mathura and Etawah: about 6,800 km² each).
 2. **Conditioning.** Priority-flood depression filling with D8 flow directions, draining to the edge of the valid
    area (Wang & Liu, 2006; pyflwdir, Eilander et al., 2021). Upstream area is accumulated along D8 paths.
 3. **Gauges.** Every station of `stations.csv` is snapped onto the stream network.
-   - Coordinates from `configs/gauge_overrides.csv` (`station_code, lon, lat, note`) replace the reported ones.
+   - Coordinates from `configs/gauge_overrides.csv` (`station_code, lon, lat, note, confirmed`) replace the reported ones.
+     Leave `lon, lat` empty to keep the reported position.
    - CWC coordinates are rounded to 0.01° (about 1 km). Among the stream cells within `snapping.radius_m` (widened
      once to `radius_max_m`), the outlet is the cell **on the main stem** that lies **closest to the reported
      point**. A cell is on the main stem when its upstream area is at least `mainstem_uparea_frac` × the largest
      candidate's.
    - A station outside the basin polygon is `outside_basin`. One with no stream cell in reach is `not_snapped`.
-   - Two stations snapped to one cell: the closer keeps it.
+   - **Small catchments.** A station whose whole catchment is below `snapping.min_gauge_area_km2` (50 km²) is
+     `unconfirmed_small`: it keeps its row and flow record, but is no outlet and gets no mini. Such outlets are often
+     on a side stream by mistake (Do et al., 2018, advise care below 50 km²). After checking its river and position
+     by hand, write `confirmed = yes` in `configs/gauge_overrides.csv`.
+   - **Shared outlets.** Two stations share one outlet when they snap to the same cell, or when they lie on the same
+     stream within `snapping.share_outlet_m` (1.5 km) and their upstream areas differ by at most
+     `share_outlet_area_frac` (1 %). The outlet is the most downstream of their cells. Every station keeps its own row,
+     flow record and attributes, and `shared_outlet_with` names the others. A `gauges_share_outlet` WARN means that
+     their river names differ, so one may be on the wrong river.
+   - `gauge_near_confluence` is a WARN when a river within reach drains more than 1.2 × the area of the chosen cell.
+   - Rivers are not burned into the DEM. On 206 gauges in 6 basins, burning fixed 4 gauges and broke 3.
 4. **Mini-catchments with the gauges as outlets.** The parents are the terminal outlets and the snapped gauges:
    - **Terminal outlets:** the largest-uparea pit (the basin outlet), plus every other edge pit draining at least
-     `partition.min_unit_area_km2`, for example delta mouths. Cells draining to smaller edge pits get no
+     `partition.min_outlet_area_km2` (default: the same as `min_unit_area_km2`), for example delta mouths. Cells draining to smaller edge pits get no
      mini-catchment, and their share is reported as `unit_coverage_of_polygon`.
    - **Incremental areas:** one multi-outlet `basins` pass gives every parent its incremental area, i.e. its
      catchment minus the catchments of the parents upstream of it.
    - **Pfafstetter coding** (Verdin & Verdin, 1999) runs inside each incremental area at a fixed depth
      (`partition.pfafstetter.depth`, level 1 by default config: at most 9 units per parent), or, with
      `depth_mode: adaptive`, at the depth whose mean unit area is closest to `target_unit_area_km2`. The parent's outlet is always a unit outlet,
-     so **every gauge is the outlet of exactly one mini-catchment**, and its watershed is a set of whole minis.
+     so **every gauge is the outlet of exactly one mini-catchment** (gauges may share one), and its watershed is a set of whole minis.
    - **Merging:** a unit smaller than `partition.min_unit_area_km2` is merged into the next unit downstream by
      dropping its pour point, repeated until no unit is too small. A parent's own outlet unit cannot be dropped. If
-     it is too small, the pour point just upstream of it is dropped instead.
+     it is too small, the pour point just upstream of it is dropped instead. Minis that stay below the minimum are
+     therefore outlets of gauges or final outlets. `mini_min_area` counts them, with a WARN for any other.
    - `partition.method: reach` gives one unit per stream reach instead.
 5. **Partition and graph.** One multi-outlet `basins` pass labels every cell with the first unit outlet on its D8
    path. `down_mini_id` is the mini of the cell just below a mini's outlet (empty at a terminal outlet).
    - Mini ids rank outlets by upstream area: `<basin_id>00001` is the basin outlet.
+   - `enclosed_by` (mini layer of `basin.gpkg`, and `gauges.csv` for a gauge's own mini) names the neighbour when more
+     than 90 % of a mini's border lies on that one mini, with a WARN `mini_enclosed`. It is a reason to look, not an
+     error: a real headwater can be enclosed.
    - Checks: ids unique, every `down_id` known, the graph acyclic, and graph area equal to D8 accumulation at each
      outlet.
 6. **Streams.** Cells with upstream area ≥ `streams.threshold_km2`, vectorised from confluence to confluence, with
@@ -98,7 +114,8 @@ The cell-exact zonal statistics need one grid, so the basin step warps all of th
 
 For every ok gauge, `gauges/gauges.csv` lists:
 - its outlet mini and all minis upstream (`upstream_mini_ids`);
-- the gauges nested inside it (`upstream_gauges`).
+- the gauges nested inside it (`upstream_gauges`), without those at the same outlet (`shared_outlet_with`);
+- two areas: `area_km2` is the full upstream area, `local_area_km2` only the part below the next gauges upstream.
 
 **Check `gauge_area_equals_uparea`.** The minis' areas must sum to the D8 upstream area at the snapped cell.
 
@@ -148,7 +165,7 @@ The design figure is about **60 B per cell**:
 | 05 Cauvery | 12,796 × 16,119 = 0.21 G cells | ≈ 13 GB |
 | 2A Ganga | 36,050 × 53,924 = 1.94 G cells | ≈ 117 GB |
 
-The Ganga grid is close to pyflwdir's 2³¹-cell int32 limit. Godavari and Ganga therefore run part by part
+The Ganga grid is close to pyflwdir's 2³¹-cell int32 limit. Godavari, Krishna, Ganga and basin 18 (Kutch, Saurashtra, Luni) therefore run part by part
 at 30 m (section 7), not at a coarser resolution.
 
 ## 7. Large basins: part by part (`parts.py`)
@@ -157,7 +174,7 @@ Basins listed in `parts.basins` are delineated one CWC sub-basin at a time (`par
 fits in memory like any other basin, and the result has the same layout and meaning as a whole-basin run.
 
 1. **Parts on the divides.** The CWC sub-basins are clipped to the basin. An overlap goes to the larger
-   part. A gap, or a detached fragment smaller than `partition.min_unit_area_km2`, goes to the neighbour
+   part. A gap, or a detached fragment smaller than `parts.min_fragment_km2`, goes to the neighbour
    with the longest shared border. A D8 of the whole basin at `parts.dag_resolution_m` (90 m) then finds
    every river that crosses from one sub-basin into another with at least `parts.dag_min_uparea_km2`.
    These crossing cells are the part outlets. Each cell takes the part of the first outlet on its D8

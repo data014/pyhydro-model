@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import shapely.geometry
-from conftest import CRS, TRANSFORM, N, build_ingestion, make_config
+from conftest import CRS, TRANSFORM, N, add_gauges, build_ingestion, make_config
 
 from pyhydro.checks import Gate
 from pyhydro.config import load_config
@@ -20,7 +20,7 @@ from pyhydro.run import run
 
 CUT = 80  # row of the cut between the two sub-basins
 IDS = {"mini_id": str, "down_mini_id": str, "terminal_mini_id": str, "station_code": str, "outlet_mini_id": str,
-       "upstream_mini_ids": str, "upstream_gauges": str}
+       "upstream_mini_ids": str, "upstream_gauges": str, "shared_outlet_with": str}
 
 
 def _write_subbasins(root):
@@ -44,7 +44,7 @@ def parts_basin(tmp_path_factory):
     cfg_whole = load_config(make_config(base, output={"dir": "whole"}))
     whole = run(cfg_whole, "99")
     cfg = load_config(make_config(base, parts={"shapefile": str(shp), "basins": ["99"], "dag_resolution_m": 30,
-                                               "dag_min_uparea_km2": 0.5}))
+                                               "dag_min_uparea_km2": 0.5, "min_fragment_km2": 1.0}))
     return whole, run(cfg, "99")
 
 
@@ -136,11 +136,30 @@ def test_part_without_gauges(tmp_path):
     df = pd.read_csv(st, dtype={"station_code": str})
     df[~df["station_code"].isin(["G 2", "G-4"])].to_csv(st, index=False)
     cfg = load_config(make_config(base, parts={"shapefile": str(_write_subbasins(base)), "basins": ["99"],
-                                               "dag_resolution_m": 30, "dag_min_uparea_km2": 0.5}))
+                                               "dag_resolution_m": 30, "dag_min_uparea_km2": 0.5,
+                                               "min_fragment_km2": 1.0}))
     root = run(cfg, "99")
     g = _gauges(root)
     assert g.loc["G-1", "status"] == "ok" and g.loc["G-1", "area_km2"] == pytest.approx(24.3567, rel=1e-4)
     assert not (pd.read_csv(root / "checks.csv")["status"] == "FAIL").any()
+
+
+def test_small_gauges_and_enclosed_flag_equal_the_whole_run(tmp_path):
+    base = build_ingestion(tmp_path)
+    small = {"min_gauge_area_km2": 15.0}
+    whole = run(load_config(make_config(base, output={"dir": "whole"}, snapping=small)), "99")
+    root = run(load_config(make_config(base, snapping=small, parts={
+        "shapefile": str(_write_subbasins(base)), "basins": ["99"], "dag_resolution_m": 30, "dag_min_uparea_km2": 0.5,
+        "min_fragment_km2": 1.0})), "99")
+    a, b = _gauges(whole), _gauges(root)
+    assert a["status"].to_dict() == b["status"].to_dict()
+    assert a.loc["G-4", "status"] == a.loc["G 2", "status"] == "unconfirmed_small"
+    flows = [pd.read_csv(p / "gauges" / "streamflow.csv") for p in (whole, root)]
+    assert set(flows[0].columns) == set(flows[1].columns) >= {"G-1", "G-4"}
+    pd.testing.assert_frame_equal(flows[0], flows[1][flows[0].columns])
+    for p in (whole, root):
+        assert "enclosed_by" in gpd.read_file(p / "basin.gpkg", layer="mini_catchments").columns
+        assert not (pd.read_csv(p / "checks.csv")["status"] == "FAIL").any()
 
 
 def test_extra_stations(tmp_path):
@@ -161,3 +180,31 @@ def test_extra_stations(tmp_path):
     assert st.loc[st["station_code"] == "G-1", "name"].item() == "Outlet"  # the ingestion row wins
     cfg.extra_stations.basins = ["01"]
     assert len(gauges.load_stations(BasinInputs.load(cfg.ingestion, "99"), None, cfg.extra_stations)) == 4
+
+
+def test_shared_outlet_across_parts_and_borders_independent_of_the_mini_minimum(parts_basin, tmp_path):
+    """G-5 shares the outlet of G-1, whose watershed spans both parts. A mini minimum above the size of the north
+    part (13 km2) must not move the part borders: only parts.min_fragment_km2 cleans them. The final-outlet limit
+    stays low: an exit below it would lose its mini and its inflow into the south part."""
+    _, before = parts_basin
+    base = build_ingestion(tmp_path)
+    add_gauges(base, ("G-5", "Outlet, second gauge", 190, 101))
+    cfg = load_config(make_config(base, partition={"min_unit_area_km2": 15.0, "min_outlet_area_km2": 1.0}, parts={
+        "shapefile": str(_write_subbasins(base)), "basins": ["99"], "dag_resolution_m": 30, "dag_min_uparea_km2": 0.5,
+        "min_fragment_km2": 1.0}))
+    root = run(cfg, "99")
+    old, new = (gpd.read_file(p / "basin.gpkg", layer="parts").set_index("name").geometry for p in (before, root))
+    assert set(old.index) == set(new.index) == {"North", "South"}
+    assert all(old[k].symmetric_difference(new[k]).area < 1.0 for k in old.index)
+    g = _gauges(root)
+    assert g.loc["G-1", "outlet_mini_id"] == g.loc["G-5", "outlet_mini_id"]
+    assert g.loc["G-1", "shared_outlet_with"] == "G-5" and g.loc["G-5", "shared_outlet_with"] == "G-1"
+    layer = gpd.read_file(root / "basin.gpkg", layer="gauges").set_index("station_code")
+    for code in ("G-1", "G-5"):
+        assert g.loc[code, "upstream_gauges"] == "G 2;G-4"
+        local = g.loc[code, "area_km2"] - g.loc["G 2", "area_km2"] - g.loc["G-4", "area_km2"]
+        assert g.loc[code, "local_area_km2"] == pytest.approx(local)
+        assert layer.loc[code, "local_area_km2"] == pytest.approx(local)
+    q = pd.read_csv(root / "gauges" / "streamflow.csv")
+    assert {"G-1", "G-5"} <= set(q.columns)
+    assert not (pd.read_csv(root / "checks.csv")["status"] == "FAIL").any()

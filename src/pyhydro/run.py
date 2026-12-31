@@ -172,6 +172,32 @@ def gauge_record(gc: dict, r, groups: dict, area: float, n_minis: int, g_poly, o
                        "runoff_ratio": rr, "suspect": suspect, **ref}
 
 
+def check_min_area(table: pd.DataFrame, gauge_of_unit: dict, min_km2: float, gate) -> None:
+    """Every mini below the minimum should be the outlet of a gauge or a final outlet (`down_id` <= 0; in a
+    basin run by parts also an exit into the next part), which cannot be merged downstream."""
+    small = table[table["area_km2"] < min_km2]
+    at_gauge = small["unit_id"].isin(list(gauge_of_unit))
+    final = ~at_gauge & (small["down_id"] <= 0)
+    other = small[~at_gauge & ~final]
+    gate.check("mini_min_area", other.empty,
+               f"{len(small)} of {len(table)} minis below {min_km2:g} km2: {int(at_gauge.sum())} at a gauge, "
+               f"{int(final.sum())} at a final outlet, {len(other)} elsewhere"
+               + (f" ({', '.join(other['mini_id'].head(10))})" if len(other) else "")
+               + (f"; smallest {small['area_km2'].min():.3f} km2" if len(small) else ""), warn_only=True)
+
+
+def flag_enclosed(polys: pd.Series, table_g: pd.DataFrame, gate) -> tuple[dict, pd.DataFrame]:
+    """Minis with nearly all their border on one neighbour (topology.enclosed_by) -> ({mini_id: neighbour},
+    gauges.csv with the neighbour of the gauge's own mini in `enclosed_by`). A flag to look at, not an error: a
+    real headwater can be enclosed, but so is a gauge placed on a side stream by mistake."""
+    by = topology.enclosed_by(polys)
+    if "outlet_mini_id" in table_g.columns:
+        table_g = table_g.assign(enclosed_by=table_g["outlet_mini_id"].map(by).astype(object).fillna(""))
+    gate.check("mini_enclosed", not by, f"{len(by)} of {len(polys)} minis lie inside one neighbour"
+               + (f": {', '.join(list(by)[:10])}" if by else ""), warn_only=True)
+    return by, table_g
+
+
 def _run_basin(cfg, binp, paths, poly_ll, grid, gates, save_rasters, info, part=None):
     """Steps 1-8 on one working grid. `part` (parts.Part) runs one sub-basin of a basin delineated part
     by part: it adds the inflow of the upstream parts, links the units to the other parts and does the
@@ -215,26 +241,28 @@ def _run_basin(cfg, binp, paths, poly_ll, grid, gates, save_rasters, info, part=
 
     # ------------------------------------------------------------ 2. gauges, then mini-catchments
     t1 = time.time()
-    st = gauges.load_stations(binp, cfg.gauge_overrides, cfg.extra_stations, cfg.gauge_qa)
+    st = gauges.load_stations(binp, cfg.gauge_overrides, cfg.extra_stations)
     snap_poly = polygon
     if part is not None:
         st = st[st["station_code"].isin(part.station_codes)].reset_index(drop=True)
         snap_poly = polygon.buffer(2 * abs(transform.a))  # a gauge assigned on the part edge counts as inside
     snap = gauges.snap_stations(st, snap_poly, crs, uparea, transform, cfg, g_g)
+    snap = gauges.share_outlets(snap, flw, cfg, g_g)
     ok = snap[snap["status"] == "ok"].copy()
     ok["outlet_idx"] = ok["outlet_idx"].astype("int64")
-    gidx = ok["outlet_idx"].to_numpy("int64")
-    parents = terminal_parents(flw, uparea, cfg.partition.min_unit_area_km2)
+    codes_at = ok.groupby("outlet_idx", sort=False)["station_code"].agg(";".join)  # one parent per outlet cell
+    gidx = codes_at.index.to_numpy("int64")
+    parents = terminal_parents(flw, uparea, cfg.partition_min_outlet_km2)
     parents["dem_uparea_km2"] = uparea_local.ravel()[parents["outlet_idx"].to_numpy("int64")].astype(float)
     parents = parents[~parents["outlet_idx"].isin(gidx)]  # a gauge on a terminal cell becomes that outlet
     gx, gy = flw.xy(gidx) if gidx.size else (np.empty(0), np.empty(0))
-    gp = pd.DataFrame({"station_code": ok["station_code"].to_numpy(), "outlet_idx": gidx,
+    gp = pd.DataFrame({"station_code": codes_at.to_numpy(), "outlet_idx": gidx,
                        "outlet_row": gidx // ncol, "outlet_col": gidx % ncol, "outlet_x": gx, "outlet_y": gy,
                        "dem_uparea_km2": uparea_local.ravel()[gidx].astype(float)})
     parents = pd.concat([parents, gp], ignore_index=True)
     parents["parent_id"] = np.arange(1, len(parents) + 1)
     parents["label"] = parents["parent_id"].astype("int32")
-    g_b.info("parents", f"{len(parents) - len(gp)} terminal outlets + {len(gp)} gauges")
+    g_b.info("parents", f"{len(parents) - len(gp)} terminal outlets + {len(gp)} gauge outlets ({len(ok)} gauges)")
     labels = flw.basins(idxs=parents["outlet_idx"].to_numpy("int64"), ids=parents["label"].to_numpy("uint32"))
     outlets, _ = units.pour_points(parents, labels, flw, d8, uparea_local, transform, cell_km2, cfg, g_b)
     del labels
@@ -266,7 +294,8 @@ def _run_basin(cfg, binp, paths, poly_ll, grid, gates, save_rasters, info, part=
     for r in ok.itertuples(index=False):
         u = unit_of_idx[int(r.outlet_idx)]
         members[r.station_code] = topology.upstream_of(u, src, tgt, table["unit_id"])
-        gauge_of_unit[u] = r.station_code
+        gauge_of_unit.setdefault(u, []).append(r.station_code)
+    check_min_area(table, gauge_of_unit, cfg.partition.min_unit_area_km2, g_b)
     # a gauge below the inflow of an upstream part: its watershed spans parts (`part` does it in step 7)
     cross = {code for code, m in members.items() if part is not None and part.receives_inflow(m)}
     cross_up = {}
@@ -385,7 +414,8 @@ def _run_basin(cfg, binp, paths, poly_ll, grid, gates, save_rasters, info, part=
     mini["topo"]["down_mini_id"] = table["down_mini_id"].to_numpy()
     mini["topo"]["n_upstream_minis"] = table["n_upstream_minis"].to_numpy()
     mini["topo"]["is_headwater"] = (table["n_upstream_minis"] == 0).to_numpy()
-    gauge_code = table["unit_id"].map(gauge_of_unit).astype(object).fillna("").to_numpy()
+    code_of_unit = {u: ";".join(codes) for u, codes in gauge_of_unit.items()}
+    gauge_code = table["unit_id"].map(code_of_unit).astype(object).fillna("").to_numpy()
     mini["name"] = pd.DataFrame({"mini_id": ids, "basin_id": bid, "basin_name": binp.basin_name,
                                  "pfaf_code": table["pfaf_code"].to_numpy(),
                                  "terminal_mini_id": table["terminal_mini_id"].to_numpy(),
@@ -416,7 +446,7 @@ def _run_basin(cfg, binp, paths, poly_ll, grid, gates, save_rasters, info, part=
         outlets = gauge_outlets(area, r, ws[code], to_ll, arrays["dem"].ravel()[oi], arrays["distnc"].ravel()[oi])
         dam_unit = np.isin(dams["mini"], m).astype(int) if len(dams) else []
         groups = describe(attributes.Zones(mask, 1), window(arrays, sl), outlets, dams_in(dams, dam_unit), static)
-        up_g = sorted(gauge_of_unit[u] for u in m if u in gauge_of_unit and gauge_of_unit[u] != code)
+        up_g = sorted(c for u in m if u != unit_of_idx[oi] for c in gauge_of_unit.get(u, []))
         gauge_record(gc, r, groups, area, len(m), ws[code], mid[unit_of_idx[oi]], [mid[u] for u in m], up_g,
                      gauge_forc[code], out)
     if part is not None:
@@ -432,14 +462,23 @@ def _run_basin(cfg, binp, paths, poly_ll, grid, gates, save_rasters, info, part=
             ws[code], gauge_forc[code] = g_poly, forcing
             io.write_csv(forcing, paths.gauges / "forcings" / f"{safe_code(code)}.csv")
             codes.append(code)
+    # an unconfirmed small gauge keeps its flow; its area is not trusted, so no depth check (infinite area)
+    for r in snap[snap["status"] == gauges.SMALL].itertuples(index=False):
+        flow = gauge_streamflow(r.station_code, np.inf, binp.streamflow, cfg.streamflow, index)
+        if flow is not None:
+            out["flows"][r.station_code] = flow["q_cms"].to_numpy()
     qa = out["qa"]
 
     gdir = paths.gauges
     gdir.mkdir(parents=True, exist_ok=True)
-    table_g = snap[["station_code", "name", "river", "lon", "lat", "overridden", "override_note", "status",
-                    "snapped_lon", "snapped_lat", "snap_dist_m"]].copy()
+    table_g = snap[["station_code", "name", "river", "lon", "lat", "overridden", "override_note", "confirmed",
+                    "status", "snapped_lon", "snapped_lat", "snap_dist_m", "dem_uparea_km2", "mainstem_uparea_km2",
+                    "shared_outlet_with"]].copy()
     if qa:  # a part may hold no gauge at all
         table_g = table_g.join(pd.DataFrame.from_dict(qa, orient="index"), on="station_code")
+    if part is None:  # a part does not know the gauges upstream of it: parts.merge adds the column
+        table_g = gauges.add_local_area(table_g)
+        enclosed, table_g = flag_enclosed(polys.geometry.rename(index=mid), table_g, g_b)
     io.write_csv(table_g, gdir / "gauges.csv")
     if codes:
         (gdir / "attributes").mkdir(exist_ok=True)
@@ -455,6 +494,8 @@ def _run_basin(cfg, binp, paths, poly_ll, grid, gates, save_rasters, info, part=
             "uparea_km2"]
     mini_geo = gpd.GeoDataFrame(table.assign(gauge_station_code=mini["name"]["gauge_station_code"].to_numpy())[keep],
                                 geometry=polys.geometry.values, crs=crs)
+    if part is None:
+        mini_geo["enclosed_by"] = mini_geo["mini_id"].map(enclosed).astype(object).fillna("")
     outlets_geo = gpd.GeoDataFrame(mini_geo[keep].copy(),
                                    geometry=gpd.points_from_xy(table["outlet_x"], table["outlet_y"]), crs=crs)
     pts = [shapely.Point(x, y) if s == "ok" else None for x, y, s in
